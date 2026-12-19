@@ -4,13 +4,16 @@
 Two sources give samples:
 
 * a geolocation GT CSV (``load_samples``): an image and its gold country;
-* a task JSONL (``load_task_samples``), written by ``infozoom.benchmarks``
-  for V*Bench, HR-Bench and InfoVQA: question, options or accepted answers
-  and the gold answer of every image (see ``tasks``).
+* task JSONL files (``load_task_samples``), written by ``infozoom.benchmarks``
+  for V*Bench, HR-Bench and InfoVQA (evaluation-only) and by
+  ``infozoom.train_data`` for training sets (Visual-CoT, geolocation):
+  question, options or accepted answers and the gold answer of every image
+  (see ``tasks``).
 
 Training only needs the image and the task; it does not read model
 predictions.  Geolocation splits are made at the level of geographic
-clusters, so nearby views of one place never fall on both sides.  im2gps3k
+clusters, so nearby views of one place never fall on both sides; other
+samples are split by ``cluster_id`` (one image with all its questions).  im2gps3k
 is the held-out test set, and benchmark samples are evaluation-only: any of
 them in a training set stops training unless explicitly allowed.
 """
@@ -171,28 +174,36 @@ def load_samples(
 
 
 def load_task_samples(
-    path: str | Path,
+    path: str | Path | Sequence[str | Path],
     *,
     ids: Optional[Iterable[str]] = None,
     sources: Optional[Iterable[str]] = None,
 ) -> Tuple[List[Sample], Dict[str, int]]:
-    """Samples from a task JSONL (one sample per line, in file order).
+    """Samples from one or more task JSONL files (one sample per line, in order).
 
     Required keys: ``image_id``, ``image_path`` (absolute, or relative to the
     JSONL file), ``answer_type`` and ``gold``; a choice task also needs
     ``question`` and ``choices``, an open task ``question`` (``answers``
     defaults to ``[gold]``).  Other ``Sample`` fields are optional.  Rows
-    whose image is missing are skipped.
+    whose image is missing are skipped.  An ``image_id`` may appear only once
+    across all files.
     """
     from infozoom.tasks import TaskSpec
 
-    root = Path(path).parent
+    paths = [path] if isinstance(path, (str, Path)) else list(path)
     wanted = set(ids) if ids is not None else None
     wanted_sources = set(sources) if sources else None
     fields = set(Sample.__dataclass_fields__)
     samples: List[Sample] = []
     skipped = {"not_selected": 0, "no_image": 0}
     seen: Set[str] = set()
+    for path in paths:
+        _read_task_file(path, wanted, wanted_sources, fields, samples, skipped, seen, TaskSpec)
+    return samples, skipped
+
+
+def _read_task_file(path, wanted, wanted_sources, fields, samples, skipped, seen, TaskSpec) -> None:
+    root = Path(path).parent
     with Path(path).open(encoding="utf-8") as handle:
         for line_no, line in enumerate(handle, start=1):
             if not line.strip():
@@ -224,7 +235,15 @@ def load_task_samples(
             except ValueError as exc:
                 raise ValueError(f"{path}:{line_no}: {exc}") from None
             samples.append(sample)
-    return samples, skipped
+
+
+def sample_source(sample: Any) -> str:
+    """Name of a sample's data source: ``source``, else ``geo`` / the answer type."""
+    source = getattr(sample, "source", None)
+    if source:
+        return str(source)
+    answer_type = getattr(sample, "answer_type", "country") or "country"
+    return "geo" if answer_type == "country" else answer_type
 
 
 def holdout_overlap(ids: Iterable[str], holdout_gt: Optional[str | Path]) -> List[str]:
@@ -291,12 +310,16 @@ def cluster_split(
     seed: int = 0,
     cell_degrees: float = 0.5,
 ) -> Tuple[List[Sample], List[Sample], Dict[str, Any]]:
-    """Train/validation split by coarse geographic cell.
+    """Train/validation split by coarse geographic cell or by ``cluster_id``.
 
-    Coarse cells (default 0.5 degrees) keep near neighbours together; the
-    returned report audits exact, cluster, landmark and 5 km overlap.
+    Samples with coordinates are grouped by coarse cell (default 0.5
+    degrees), which keeps near neighbours together; the others by their
+    ``cluster_id`` (for a VQA set: every question about one image stays on
+    one side).  The report audits exact, cluster and 5 km overlap.
     """
     def unit(sample: Sample) -> str:
+        if sample.latitude is None or sample.longitude is None:
+            return f"cluster:{sample.cluster_id}" if sample.cluster_id else f"image_fallback:{sample.image_id}"
         record = SimpleNamespace(
             id=sample.image_id,
             ground_truth=SimpleNamespace(latitude=sample.latitude, longitude=sample.longitude),
@@ -327,6 +350,12 @@ def cluster_split(
         "train_images": len(train),
         "val_images": len(val),
         "cell_degrees": cell_degrees,
+        "sources": {
+            name: {"train": sum(sample_source(s) == name for s in train),
+                   "val": sum(sample_source(s) == name for s in val)}
+            for name in sorted({sample_source(s) for s in samples})
+        },
+        "sample_cluster_overlap": len({s.cluster_id for s in train} & {s.cluster_id for s in val}),
     }
     if train and val:
         audit = audit_split_leakage(refs(train), refs(val))

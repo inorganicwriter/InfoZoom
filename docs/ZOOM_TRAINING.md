@@ -109,8 +109,10 @@ R = 1[correct]
 
 ## 4. Data and splits
 
-Training needs only an image and its gold country. The guards below keep the
-evaluation clean:
+Training needs only an image and its task: a gold country, or a question
+with its answer for the training sets of [TRAINING_DATA.md](TRAINING_DATA.md)
+(Visual-CoT, mixable with geolocation through several `--samples` files and
+`grpo --source-weights`). The guards below keep the evaluation clean:
 
 - **Held-out guard.** `split`, `build-sft`, `sft` and `grpo` refuse any image
   of the im2gps3k held-out set (`--holdout-gt`, default
@@ -118,7 +120,8 @@ evaluation clean:
   evaluation-only benchmark sample unless `--allow-holdout` is passed for a deliberate ablation. A missing
   held-out file is an error, not an empty set.
 - **Cluster split.** `split` assigns whole 0.5° geographic cells to train or
-  validation and reports exact, cluster and 5 km overlap.
+  validation and reports exact, cluster and 5 km overlap. Samples without
+  coordinates are grouped by `cluster_id` (one image with all its questions).
 - **Train ids for SFT.** `build-sft` uses only `--train-ids`, so no
   validation image reaches the cold start.
 - **Evidence for SFT.** `build-sft` needs info-gain rows made with
@@ -176,8 +179,8 @@ threshold 0.05:
 
 | File | Content |
 | --- | --- |
-| `train_log.jsonl` | Per step: mean reward, accuracy, zoom rate, mean zooms, effective zoom rate (share of zooms with positive marginal gain), mean gain and cost, invalid rate, flat groups, loss, KL, gradient norm |
-| `rollouts.jsonl` | Every episode: turns, actions, boxes, answer, reward breakdown |
+| `train_log.jsonl` | Per step: sources drawn, mean reward, accuracy, mean accuracy reward (`score_mean`; ANLS for open answers), zoom rate, mean zooms, effective zoom rate (share of zooms with positive marginal gain), mean gain and cost, invalid rate, flat groups, loss, KL, gradient norm |
+| `rollouts.jsonl` | Every episode: source, turns, actions, boxes, answer, reward breakdown |
 | `checkpoint-N/`, `final/` | LoRA adapters |
 | `eval/summary.json` | Accuracy, zoom rate, effective zoom rate, cost, invalid rate, generated and prompt tokens (with an applied gate, its pass included; `zoom_*_tokens_mean` without it), latency, gate |
 | `run_manifest.json` | Arguments, model fingerprint, configs |

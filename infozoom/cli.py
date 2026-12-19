@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
-"""``python -m infozoom``: bench-convert, info-gain, split, build-sft, sft, grpo, eval,
-router-distill, router-eval."""
+"""``python -m infozoom``: bench-convert, train-convert, info-gain, split, build-sft, sft,
+grpo, eval, router-distill, router-eval."""
 
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 def _samples(args, ids_path: Optional[str], *, need_ids: bool = False) -> List[zdata.Sample]:
-    """Samples from --samples (task JSONL) or --gt/--image-dir (geolocation).
+    """Samples from --samples (task JSONL files) or --gt/--image-dir (geolocation).
 
     ``need_ids``: a geolocation run must name its split (``--ids``); a
     benchmark JSONL is evaluation-only and may be used whole.
@@ -119,6 +119,25 @@ def _scorer_factory(policy: Any, reward: RewardConfig):
     return make
 
 
+def _source_weights(items: Optional[List[str]]) -> Optional[dict]:
+    """``["geo=1", "viscot_textvqa=0.5"]`` -> ``{"geo": 1.0, ...}``."""
+    if not items:
+        return None
+    weights = {}
+    for item in items:
+        name, sep, value = item.partition("=")
+        try:
+            weight = float(value)
+        except ValueError:
+            weight = -1.0
+        if not sep or not name.strip() or weight < 0:
+            raise ValueError(f"--source-weights: expected SOURCE=WEIGHT (weight >= 0), got {item!r}")
+        weights[name.strip()] = weight
+    if not any(weights.values()):
+        raise ValueError("--source-weights: every weight is zero")
+    return weights
+
+
 def _reward(args) -> RewardConfig:
     return RewardConfig(
         lambda_info=args.lambda_info, tau=args.tau,
@@ -207,6 +226,7 @@ def cmd_grpo(args) -> int:
         max_new_tokens=args.max_new_tokens, learning_rate=args.learning_rate,
         clip_low=args.clip_low, clip_high=args.clip_high, beta=args.beta,
         advantage_scale=args.advantage_scale, save_every=args.save_every, seed=args.seed,
+        source_weights=_source_weights(args.source_weights),
     )
     output = Path(args.output)
     _manifest(args, output, "grpo", policy, config=config.to_dict(), reward=reward.to_dict(),
@@ -324,10 +344,10 @@ def cmd_router_eval(args) -> int:
 # ---------------------------------------------------------------------------
 
 def _data_args(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--samples", default=None,
-                   help="Task JSONL (bench-convert output) instead of --gt/--image-dir")
+    p.add_argument("--samples", nargs="+", default=None,
+                   help="Task JSONL file(s) (bench-convert / train-convert) instead of --gt/--image-dir")
     p.add_argument("--sources", nargs="+", default=None,
-                   help="With --samples: keep only these benchmarks (e.g. vstar hrbench_4k)")
+                   help="With --samples: keep only these sources (e.g. vstar hrbench_4k viscot_textvqa)")
     p.add_argument("--gt", default=None, help="Ground-truth CSV (image_id, country, latitude, longitude)")
     p.add_argument("--image-dir", default=None)
     p.add_argument("--manifest", default=None, help="Image manifest CSV (image_id, file_name / relative_path)")
@@ -369,9 +389,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m infozoom", description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    from infozoom import benchmarks, info_gain_cli
+    from infozoom import benchmarks, info_gain_cli, train_data
 
     benchmarks.add_parser(sub)
+    train_data.add_parser(sub)
     info_gain_cli.add_parser(sub)
 
     p = sub.add_parser("split", help="Cluster-level train/val split of a GT file")
@@ -425,6 +446,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--advantage-scale", default="std", choices=["std", "none"])
     p.add_argument("--save-every", type=int, default=25)
     p.add_argument("--no-info-reward", action="store_true", help="Ablation: accuracy and cost only")
+    p.add_argument("--source-weights", nargs="+", default=None, metavar="SOURCE=WEIGHT",
+                   help="Draw images by source with these weights (e.g. geo=1 viscot_textvqa=0.5); "
+                        "every source in the training set needs a weight")
     p.add_argument("--seed", type=int, default=0)
     _merge_args(p)
     p.set_defaults(func=cmd_grpo)

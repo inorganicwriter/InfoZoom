@@ -205,8 +205,9 @@ def add_parser(sub) -> None:
     p = sub.add_parser(
         "info-gain", help="Crop information gain (Delta-SI) of clue, grid and random crops",
     )
-    p.add_argument("--samples", default=None, help="Task JSONL (bench-convert output) instead of --gt")
-    p.add_argument("--sources", nargs="+", default=None, help="With --samples: keep only these benchmarks")
+    p.add_argument("--samples", nargs="+", default=None,
+                   help="Task JSONL file(s) (bench-convert / train-convert) instead of --gt")
+    p.add_argument("--sources", nargs="+", default=None, help="With --samples: keep only these sources")
     p.add_argument("--gt", default=None, help="Ground Truth CSV (image_id, country, ...)")
     p.add_argument("--image-dir", default=None, help="Image directory (with --gt)")
     p.add_argument("--manifest", default=None, help="Image manifest CSV (file_name / relative_path)")

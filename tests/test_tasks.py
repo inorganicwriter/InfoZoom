@@ -155,7 +155,7 @@ def test_cli_samples_source_rules(tmp_path):
                                      manifest=None), None, need_ids=True)
     parsed = cli.build_parser().parse_args(
         ["eval", "--samples", str(path), "--model", "m", "--output", "o"])
-    assert parsed.ids is None and parsed.samples == str(path)
+    assert parsed.ids is None and parsed.samples == [str(path)]
 
 
 # ---------------------------------------------------------------------------

@@ -10,6 +10,7 @@ Modules:
 * ``protocol``  -- action format (``<zoom>`` / ``<answer>``) and turn texts
 * ``tasks``     -- answer types (country, multiple choice, open): prompts and judges
 * ``benchmarks`` -- V*Bench / HR-Bench / InfographicVQA converters and metrics
+* ``train_data`` -- training sets beyond geolocation (Visual-CoT) and geolocation as task JSONL
 * ``data``      -- samples (GT CSV or task JSONL), cluster splits, held-out guards
 * ``env``       -- multi-turn zoom episodes (rollouts)
 * ``rewards``   -- accuracy + clipped marginal Delta-SI - visual-token cost

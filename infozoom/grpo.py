@@ -17,6 +17,7 @@ import json
 import logging
 import random
 import time
+from collections import Counter
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
@@ -105,9 +106,18 @@ class GRPOConfig:
     save_every: int = 25
     crop_min_side: float = 0.1
     seed: int = 0
+    # Draw each image's source with these weights (``data.sample_source``);
+    # ``None`` draws uniformly over images.
+    source_weights: Optional[Dict[str, float]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
+
+
+def _source_of(sample: Any) -> str:
+    from infozoom.data import sample_source
+
+    return sample_source(sample)
 
 
 def _load_image(path: str) -> Any:
@@ -144,11 +154,43 @@ class GRPOTrainer:
         self.optimizer = optimizer
         self.rng = random.Random(config.seed)
         self._order: List[int] = []
+        self._pools = self._source_pools(config.source_weights)
 
     # -- data ---------------------------------------------------------------
+    def _source_pools(self, weights: Optional[Dict[str, float]]) -> Optional[Dict[str, Any]]:
+        """Per-source sample indices for weighted drawing (``None``: uniform)."""
+        if not weights:
+            return None
+        from infozoom.data import sample_source
+
+        pools: Dict[str, List[int]] = {}
+        for index, sample in enumerate(self.samples):
+            pools.setdefault(sample_source(sample), []).append(index)
+        missing = sorted(set(pools) - set(weights))
+        unknown = sorted(set(weights) - set(pools))
+        if missing or unknown:
+            raise ValueError(
+                f"source weights must name exactly the training sources {sorted(pools)}; "
+                f"missing {missing}, unknown {unknown}"
+            )
+        names = [name for name in sorted(pools) if weights[name] > 0]
+        if not names:
+            raise ValueError("every training source has weight zero")
+        return {"names": names, "weights": [float(weights[n]) for n in names],
+                "indices": pools, "orders": {n: [] for n in names}}
+
     def _next_batch(self) -> List[Any]:
         batch = []
         while len(batch) < self.config.images_per_step:
+            if self._pools is not None:
+                pools = self._pools
+                name = self.rng.choices(pools["names"], weights=pools["weights"])[0]
+                order = pools["orders"][name]
+                if not order:
+                    order.extend(pools["indices"][name])
+                    self.rng.shuffle(order)
+                batch.append(self.samples[order.pop()])
+                continue
             if not self._order:
                 self._order = list(range(len(self.samples)))
                 self.rng.shuffle(self._order)
@@ -251,6 +293,8 @@ class GRPOTrainer:
         return {
             "reward_mean": float(np.mean(rewards)),
             "accuracy": float(np.mean([t.correct for t in trajs])),
+            "score_mean": float(np.mean([float(getattr(t, "score", 0.0) or 0.0) for t in trajs])),
+            "sources": dict(Counter(_source_of(g["sample"]) for g in groups)),
             "zooms_mean": float(np.mean([t.n_zooms for t in trajs])),
             "zoom_rate": float(np.mean([t.n_zooms > 0 for t in trajs])),
             "effective_zoom_rate": float(np.mean([g > 0.0 for g in gains])) if gains else None,
@@ -281,8 +325,10 @@ class GRPOTrainer:
                 handle.write(json.dumps(metrics) + "\n")
             with rollouts_path.open("a", encoding="utf-8") as handle:
                 for group in groups:
+                    source = _source_of(group["sample"])
                     for traj in group["trajectories"]:
-                        handle.write(json.dumps({"step": step, **traj.to_dict()}, ensure_ascii=False) + "\n")
+                        record = {"step": step, "source": source, **traj.to_dict()}
+                        handle.write(json.dumps(record, ensure_ascii=False) + "\n")
             logger.info(
                 "step %d reward %.3f acc %.3f zooms %.2f (%.0fs)",
                 step, metrics["reward_mean"], metrics["accuracy"], metrics["zooms_mean"], metrics["seconds"],

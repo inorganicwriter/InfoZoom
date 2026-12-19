@@ -109,5 +109,6 @@ Together these two show whether zooms land on the evidence, beyond answer accura
 ## Not covered
 
 - **ZoomBench:** has no converter yet.
+- **Training sets:** see [TRAINING_DATA.md](TRAINING_DATA.md). `train-convert viscot --exclude` drops training images that are byte-identical to the benchmark images.
 - **Other VLMEvalKit multiple-choice TSVs:** they use the same layout as HR-Bench, but they are untested. Use `bench-convert hrbench --source <name>`.
 - **Judges:** there is no LLM-judge fallback. Replies that fit no rule are wrong, which is stricter than VLMEvalKit's matching with an LLM judge.

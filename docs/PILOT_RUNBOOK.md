@@ -199,21 +199,19 @@ python -m infozoom split --samples data/train/imageo.jsonl data/train/viscot.jso
 
 ## 3. 线索框（GLARE 仓库）
 
-ΔSI 的 clue 候选来自 Qwen4 自己报告的线索框。在 GLARE 仓库里，用 GLARE 试点的 Qwen4 行为结果导出：
+ΔSI 的 clue 候选来自 Qwen4 自己报告的线索框，由 GLARE 试点第 5b.1 节导出。这里把文件复制过来：
 
 ```bash
-cd /home/nas/lsr/GLARE
-python scripts/export_clue_boxes.py \
-  --pred data/experiments/imageo/qwen4/pilot_limit20/results_qwen4.json \
-  --gt data/imageo/ground_truth.csv \
-  --output $P/clue_boxes_qwen4.jsonl
-cd /home/nas/lsr/InfoZoom
+G=/home/nas/lsr/GLARE/data/experiments/imageo/qwen4/pilot_limit20
+[ -f $G/clue_boxes_qwen4.jsonl ] || (cd /home/nas/lsr/GLARE && python scripts/export_clue_boxes.py \
+  --pred $G/results_qwen4.json --gt data/imageo/ground_truth.csv --output $G/clue_boxes_qwen4.jsonl)
+cp $G/clue_boxes_qwen4.jsonl $P/
 python -c "import json,sys; [print(json.loads(l)['image_id']) for l in open(sys.argv[1], encoding='utf-8')]" \
   $P/clue_boxes_qwen4.jsonl > $P/clue_ids.txt
 wc -l $P/clue_ids.txt
 ```
 
-GLARE 的 Qwen4 试点还没跑（例如 vLLM 暂不支持 Qwen4）时，跳过本节。4.1 去掉 `--clues`，改用 `--ids $P/split/train_ids.csv --limit 20`，这样只评网格候选。
+GLARE 的 Qwen4 试点还没跑（`$G/results_qwen4.json` 不存在，例如 vLLM 暂不支持 Qwen4）时，跳过本节。4.1 去掉 `--clues`，改用 `--ids $P/split/train_ids.csv --limit 20`，这样只评网格候选。
 
 ---
 
@@ -418,18 +416,9 @@ python -m infozoom pareto --output $P/pareto \
 
 ---
 
-## 10. GLARE 衔接（可选）
+## 10. GLARE 衔接
 
-确认 GLARE 能读 InfoZoom 的输出：
-
-```bash
-cd /home/nas/lsr/GLARE
-python scripts/analyze_crop_sufficiency.py \
-  --info-gain $P/info_gain_imageo/info_gain.jsonl \
-  --output data/experiments/imageo/qwen4/pilot_limit20/crop_sufficiency.json
-```
-
-有 Qwen4 白盒产物时加 `--heatmap-dir`；有遮挡报告时加 `--ablation-report`。只检查能否运行，20 张图得出的数值不解读。
+第 4 步的 `info_gain_imageo/info_gain.jsonl` 由 GLARE 读取，做线索充分性分析。命令和检查项见 GLARE 试点手册第 5b.2 节，在 GLARE 仓库里运行。
 
 ---
 

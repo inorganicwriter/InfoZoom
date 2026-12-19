@@ -226,3 +226,13 @@ def test_probe_reports_agreement(server, tmp_path):
     Adapter.build_chat_inputs = lambda self, m, i: {"input_ids": np.zeros((1, 5), dtype=np.int64)}
     report = vllm_rollout.probe(Adapter(), client)
     assert not report["ok"] and not report["checks"]["prompt_tokens_match"]
+
+
+def test_lora_sync_sends_absolute_paths(tmp_path, monkeypatch):
+    # vLLM resolves the path on its own machine, against its own working directory.
+    from pathlib import Path
+
+    monkeypatch.chdir(tmp_path)
+    sync = vllm_rollout.LoRASync(None, None, local_dir="lora_sync")
+    assert Path(sync.remote_dir).is_absolute() and sync.local_dir == (tmp_path / "lora_sync").resolve()
+    assert vllm_rollout.LoRASync(None, None, local_dir="x", remote_dir="/srv/x").remote_dir == "/srv/x"

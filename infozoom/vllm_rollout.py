@@ -301,7 +301,9 @@ class LoRASync:
                  remote_dir: Optional[str] = None, command: Optional[str] = None, keep: int = 2) -> None:
         self.client = client
         self.rollout = rollout
-        self.local_dir = Path(local_dir)
+        # The server resolves the path itself: a relative one would be read
+        # against the server's working directory.
+        self.local_dir = Path(local_dir).resolve()
         self.remote_dir = (remote_dir or str(self.local_dir)).rstrip("/\\")
         self.command = command
         self.keep = max(int(keep), 1)
@@ -413,6 +415,8 @@ def probe(
     checks["eos_kept_on_stop"] = all(t["ends_with_eos"] for t in turns if t["finish_reason"] == "stop")
     checks["logprobs_returned"] = all(len(o["ids"]) > 0 for _, o in samples)
 
+    if lora_path and not Path(lora_path).is_absolute() and Path(lora_path).exists():
+        lora_path = str(Path(lora_path).resolve())   # the server resolves paths itself
     if lora_path:
         name = "infozoom-probe"
         try:

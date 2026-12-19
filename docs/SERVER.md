@@ -23,7 +23,7 @@ episode at a time.
 
 ## 0. First-run checklist
 
-Run these in order before any training. Each step settles something that
+Run these in order before any training; [PILOT_RUNBOOK.md](PILOT_RUNBOOK.md) runs them as part of a small end-to-end pilot. Each step settles something that
 local tests on tiny checkpoints cannot. Keep the JSON outputs under
 `data/experiments/probes/`; they decide the flags of later runs.
 

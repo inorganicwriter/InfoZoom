@@ -19,6 +19,7 @@ uncertainty gate lets confident samples answer in one pass.
 | - | Answer types (country, multiple choice, open) and benchmarks (V*Bench, HR-Bench 4K/8K, InfographicVQA) | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) |
 | - | Training sets beyond geolocation (Visual-CoT), mixing and source weights | [docs/TRAINING_DATA.md](docs/TRAINING_DATA.md) |
 | - | Two-machine training (L20 trainer + 4090 vLLM sampler), `vllm-probe` | [docs/SERVER.md](docs/SERVER.md) |
+| - | Server pilot run of the whole pipeline (Chinese) | [docs/PILOT_RUNBOOK.md](docs/PILOT_RUNBOOK.md) |
 | - | Same-base baselines: random / searched zooms, DeepEyes-style reward, box-supervised SFT, FastV- and VisionZip-style and QSA token ranking | [docs/BASELINES.md](docs/BASELINES.md) |
 
 ## Install

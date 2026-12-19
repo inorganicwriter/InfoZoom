@@ -1,13 +1,16 @@
 # -*- coding: utf-8 -*-
 """Episode reward: accuracy + clipped marginal Delta-SI - visual-token cost.
 
-    R = 1[correct]
+    R = accuracy
         + lambda_info * sum_k clip(dSI(c_k | c_<k), 0, tau)
         - lambda_cost * (image tokens of all crops / image tokens of the photo)
         - invalid_penalty * (invalid replies + truncation)
 
-* The Delta-SI terms use the gold country and the fixed question of
-  ``info-gain``; they are a training-only (privileged) signal.
+* accuracy is 1/0 for countries and option letters and ANLS for open
+  answers (``tasks.TaskSpec.score``).
+* The Delta-SI terms use the gold answer and the fixed question of
+  ``info-gain`` (``TaskSpec.scorer_prompt``); they are a training-only
+  (privileged) signal.
 * They are scored by a frozen scorer (the base model with LoRA disabled), so
   the policy cannot raise its reward by changing its own likelihoods.
 * Each zoom is scored given the crops before it, so re-zooming on content
@@ -28,7 +31,7 @@ class RewardConfig:
     tau: float = 1.0
     lambda_cost: float = 0.1
     invalid_penalty: float = 0.2
-    scorer_prompt: str = INFO_GAIN_PROMPT
+    scorer_prompt: str = INFO_GAIN_PROMPT   # geolocation; other tasks use their own question
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -57,12 +60,19 @@ class ContextScorer:
     def for_adapter(
         cls,
         adapter: Any,
-        gold: str,
+        gold: Any,
         *,
         prompt: str = INFO_GAIN_PROMPT,
         reference_context: Optional[Callable[[], Any]] = None,
     ) -> "ContextScorer":
+        """``gold``: a gold country (scored with ``prompt``) or a ``TaskSpec``."""
         import contextlib
+
+        from infozoom.tasks import as_task
+
+        task = as_task(gold)
+        prompt = task.scorer_prompt(prompt)
+        gold = task.target()
 
         def score(images: List[Any]) -> AnswerScore:
             ctx = reference_context() if reference_context else contextlib.nullcontext()
@@ -93,7 +103,8 @@ def episode_reward(
     config: RewardConfig,
 ) -> Dict[str, Any]:
     """Reward breakdown for one trajectory (also stored on it)."""
-    accuracy = 1.0 if trajectory.correct else 0.0
+    # An exact answer scores 1; ``score`` adds partial credit (ANLS).
+    accuracy = max(float(getattr(trajectory, "score", 0.0) or 0.0), 1.0 if trajectory.correct else 0.0)
     gains: List[float] = []
     cost = 0.0
     if trajectory.boxes and scorer is not None:

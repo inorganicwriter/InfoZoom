@@ -18,8 +18,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
-from infozoom.info_gain import Box, country_matches, crop_image, expand_box
+from infozoom.info_gain import Box, crop_image, expand_box
 from infozoom import protocol
+from infozoom.tasks import as_task
 
 
 @dataclass
@@ -48,6 +49,7 @@ class Trajectory:
     crops: List[Any] = field(default_factory=list)       # PIL crops, not serialised
     answer: Optional[str] = None
     correct: bool = False
+    score: float = 0.0                   # accuracy reward: 0/1, ANLS for open answers
     n_invalid: int = 0
     truncated: bool = False
     reward: Dict[str, Any] = field(default_factory=dict)
@@ -74,6 +76,7 @@ class Trajectory:
             "group": self.group,
             "answer": self.answer,
             "correct": self.correct,
+            "score": self.score,
             "n_zooms": self.n_zooms,
             "n_invalid": self.n_invalid,
             "truncated": self.truncated,
@@ -92,7 +95,7 @@ class Trajectory:
 def rollout(
     policy: Any,
     image: Any,
-    gold: str,
+    gold: Any,
     *,
     image_id: str = "",
     max_zooms: int = 3,
@@ -105,6 +108,9 @@ def rollout(
 ) -> Trajectory:
     """Run one episode: at most ``max_zooms`` zooms, then an answer.
 
+    ``gold`` is a gold country or a ``tasks.TaskSpec``; the task gives the
+    first prompt (unless ``prompt`` is set) and judges the answer.
+
     The episode ends at the first answer, or after ``max_zooms + 1`` turns
     (truncated, scored as wrong).  An invalid reply costs a turn and gets a
     correction message; a zoom after the budget is spent counts as invalid.
@@ -114,7 +120,10 @@ def rollout(
     zoom when a threshold is given.  ``record_gate`` only records it.
     """
     sampling = sampling or SamplingConfig()
-    traj = Trajectory(image_id=image_id, gold=gold)
+    task = as_task(gold)
+    prompt = prompt or task.agent_prompt(max_zooms)
+    hint = task.answer_hint()
+    traj = Trajectory(image_id=image_id, gold=task.gold)
     if gate_threshold is not None or record_gate:
         import time
 
@@ -122,7 +131,7 @@ def rollout(
 
         started = time.perf_counter()
         result = gate_mod.score_gate(
-            gate_mod.answer_gate(policy, image, max_zooms=max_zooms, prompt=prompt), gold,
+            gate_mod.answer_gate(policy, image, max_zooms=max_zooms, prompt=prompt), task,
         )
         result.latency_s = time.perf_counter() - started
         result.passed = gate_mod.passes(result, gate_threshold)
@@ -130,8 +139,9 @@ def rollout(
         if result.passed:
             traj.answer = result.answer
             traj.correct = bool(result.correct)
+            traj.score = float(result.score or 0.0)
             return traj
-    messages = [protocol.first_user_message(prompt or protocol.agent_prompt(max_zooms))]
+    messages = [protocol.first_user_message(prompt)]
     images = [image]
     for _ in range(int(max_zooms) + 1):
         inputs = policy.build_chat_inputs(messages, images)
@@ -162,7 +172,8 @@ def rollout(
         messages.append(protocol.text_message("assistant", text))
         if action.kind == "answer":
             traj.answer = action.answer
-            traj.correct = country_matches(action.answer, gold)
+            traj.correct = task.is_correct(action.answer)
+            traj.score = task.score(action.answer)
             return traj
         if action.kind == "zoom":
             box = expand_box(action.box, pad=crop_pad, min_side=crop_min_side)
@@ -170,13 +181,9 @@ def rollout(
             crop = crop_image(image, box)
             traj.crops.append(crop)
             images.append(crop)
-            messages.append(protocol.observation_message(box, zooms_left - 1))
+            messages.append(protocol.observation_message(box, zooms_left - 1, hint))
         else:
             traj.n_invalid += 1
-            text_out = (
-                protocol.INVALID_TEXT.format(left=zooms_left) if zooms_left > 0
-                else protocol.NO_ZOOM_LEFT_TEXT
-            )
-            messages.append(protocol.text_message("user", text_out))
+            messages.append(protocol.text_message("user", protocol.correction_text(zooms_left, hint)))
     traj.truncated = True
     return traj

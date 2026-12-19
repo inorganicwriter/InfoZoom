@@ -27,6 +27,7 @@ from infozoom import protocol
 from infozoom.env import SamplingConfig, Trajectory, rollout
 from infozoom.gate import gate_sweep
 from infozoom.rewards import ContextScorer, RewardConfig, episode_reward
+from infozoom.tasks import as_task
 
 logger = logging.getLogger(__name__)
 
@@ -168,7 +169,7 @@ class GRPOTrainer:
             trajectories = []
             for _ in range(cfg.group_size):
                 traj = rollout(
-                    self.policy, image, sample.gold, image_id=sample.image_id,
+                    self.policy, image, as_task(sample), image_id=sample.image_id,
                     max_zooms=cfg.max_zooms, sampling=sampling,
                     crop_min_side=cfg.crop_min_side,
                 )
@@ -314,15 +315,19 @@ def sft_turns(row: Dict[str, Any], *, crop_min_side: float = 0.1) -> List[Dict[s
     """Training turns of one cold-start row: context messages, crop boxes, reply."""
     from infozoom.info_gain import expand_box
 
-    from infozoom.sft_data import row_actions
+    from infozoom.sft_data import row_actions, row_task
 
+    task = row_task(row)
+    max_zooms = int(row.get("max_zooms", 3))
     actions = []
     for kind, box, answer in row_actions(row):
         if kind == "zoom":
             box = expand_box(box, pad=0.0, min_side=crop_min_side)
         actions.append((kind, box, answer))
     boxes = [box for kind, box, _ in actions if kind == "zoom"]
-    turns = protocol.build_conversation(actions, max_zooms=int(row.get("max_zooms", 3)))
+    turns = protocol.build_conversation(
+        actions, max_zooms=max_zooms, prompt=task.agent_prompt(max_zooms), hint=task.answer_hint(),
+    )
     return [
         {"messages": messages, "text": text, "boxes": boxes[: n_images - 1]}
         for messages, text, n_images in turns
@@ -400,6 +405,7 @@ def evaluate(
     gate_threshold: Optional[float] = None,
     record_gate: bool = False,
     gate_thresholds: Sequence[float] = (0.05, 0.1, 0.2, 0.3, 0.5, 0.75, 1.0, 1.5, 2.0),
+    target_coverage: float = 0.5,
 ) -> Dict[str, Any]:
     """Greedy episodes: accuracy, zoom use and cost (and gains with a scorer).
 
@@ -412,18 +418,27 @@ def evaluate(
     of the totals and latency, and ``gate.sweep`` reports every threshold in
     ``gate_thresholds`` from the recorded entropies (the sweep needs the zoom
     episode of every image).
+
+    ``benchmarks`` reports accuracy per benchmark and category (HR-Bench:
+    averaged over cycles; open answers: ANLS in ``score``).  For samples
+    with annotated ``target_boxes`` (V*Bench), ``target_hit_rate`` is the
+    share of zooms covering at least ``target_coverage`` of a target box and
+    ``target_found_rate`` the share of those images where some zoom does.
     """
     reward = reward or RewardConfig()
     sampling = SamplingConfig(max_new_tokens=max_new_tokens, temperature=0.0)
     if hasattr(policy, "eval_mode"):
         policy.eval_mode()
+    from infozoom.benchmarks import benchmark_metrics, box_coverage
+
     trajs: List[Trajectory] = []
+    records: List[Dict[str, Any]] = []
     handle = Path(output_path).open("w", encoding="utf-8") if output_path else None
     try:
         for sample in samples:
             image = _load_image(sample.image_path)
             started = time.perf_counter()
-            traj = rollout(policy, image, sample.gold, image_id=sample.image_id,
+            traj = rollout(policy, image, as_task(sample), image_id=sample.image_id,
                            max_zooms=max_zooms, sampling=sampling,
                            gate_threshold=gate_threshold, record_gate=record_gate)
             traj.latency_s = time.perf_counter() - started
@@ -433,8 +448,21 @@ def evaluate(
             scorer = scorer_factory(sample) if scorer_factory else None
             episode_reward(traj, image, scorer, reward)
             trajs.append(traj)
+            record = {
+                "source": getattr(sample, "source", None),
+                "category": getattr(sample, "category", None),
+                "group": getattr(sample, "group", None),
+                "score": traj.score if traj.answer is not None else 0.0,
+                "correct": traj.correct,
+            }
+            targets = getattr(sample, "target_boxes", None)
+            if targets:
+                record["target_hits"] = [
+                    any(box_coverage(box, t) >= target_coverage for t in targets) for box in traj.boxes
+                ]
+            records.append(record)
             if handle:
-                handle.write(json.dumps(traj.to_dict(), ensure_ascii=False) + "\n")
+                handle.write(json.dumps({**traj.to_dict(), **record}, ensure_ascii=False) + "\n")
     finally:
         if handle:
             handle.close()
@@ -450,7 +478,7 @@ def evaluate(
     gated = [t for t in trajs if t.gate]
     gate_summary = None
     if gated:
-        records = [
+        gate_records = [
             {"gate": t.gate, "correct": t.correct,
              "prompt_tokens": zoom_prompt(t), "generated_tokens": t.n_generated_tokens}
             for t in gated
@@ -459,11 +487,20 @@ def evaluate(
             "threshold": gate_threshold,
             "pass_rate": sum(bool(t.gate.get("passed")) for t in gated) / len(gated),
             "prompt_tokens_mean": sum(int(t.gate.get("prompt_tokens") or 0) for t in gated) / len(gated),
-            "sweep": gate_sweep(records, gate_thresholds) if gate_threshold is None else None,
+            "sweep": gate_sweep(gate_records, gate_thresholds) if gate_threshold is None else None,
         }
+    hits = [h for r in records for h in r.get("target_hits", [])]
+    with_targets = [r for r in records if "target_hits" in r]
     return {
         "n_images": len(trajs),
         "accuracy": sum(t.correct for t in trajs) / n,
+        "score_mean": sum(r["score"] for r in records) / n,
+        "benchmarks": benchmark_metrics(records) if any(r["source"] for r in records) else None,
+        "target_hit_rate": sum(hits) / len(hits) if hits else None,
+        "target_found_rate": (
+            sum(any(r["target_hits"]) for r in with_targets) / len(with_targets)
+            if with_targets else None
+        ),
         "zoom_rate": sum(t.n_zooms > 0 for t in trajs) / n,
         "zooms_mean": sum(t.n_zooms for t in trajs) / n,
         "effective_zoom_rate": (

@@ -34,7 +34,7 @@ first):
 - **Replies.** Each reply holds one action:
   - `<zoom>[x1, y1, x2, y2]</zoom>`: fractions of the original photo, so
     every crop is comparable with the Delta-SI crops;
-  - `<answer>country</answer>`.
+  - `<answer>country</answer>`; for benchmark tasks an option letter or a short answer (see [BENCHMARKS.md](BENCHMARKS.md)).
 - **Zoom results.** A zoom returns the crop as a new user turn: the image
   first, then the remaining budget. A crop is cut from the original-resolution
   image (minimum side 0.1) and encoded with the model's usual image budget.
@@ -60,7 +60,8 @@ R = 1[correct]
 - **Accuracy term.** The answer counts as correct only when it names
   exactly the gold country (aliases such as "USA" resolve). A substring match
   would pay for listing several countries ("France or Belgium") or for a
-  longer name ("South Sudan" for Sudan).
+  longer name ("South Sudan" for Sudan). On benchmark tasks it is 0/1 for
+  the option letter and ANLS for open answers ([BENCHMARKS.md](BENCHMARKS.md)).
 - **Delta-SI term.** It is the step-1 quantity, computed from the gold
   country and the fixed info-gain question. It is a training-only,
   privileged signal.
@@ -112,8 +113,9 @@ Training needs only an image and its gold country. The guards below keep the
 evaluation clean:
 
 - **Held-out guard.** `split`, `build-sft`, `sft` and `grpo` refuse any image
-  of the im2gps3k held-out set (`--holdout-gt`, default `path.im2gps3k`)
-  unless `--allow-holdout` is passed for a deliberate ablation. A missing
+  of the im2gps3k held-out set (`--holdout-gt`, default
+  `$INFOZOOM_DATA_ROOT/im2gps3k/ground_truth.csv`) and every
+  evaluation-only benchmark sample unless `--allow-holdout` is passed for a deliberate ablation. A missing
   held-out file is an error, not an empty set.
 - **Cluster split.** `split` assigns whole 0.5° geographic cells to train or
   validation and reports exact, cluster and 5 km overlap.

@@ -8,7 +8,9 @@ Modules:
 * ``info_gain``  -- crop information gain (Delta-SI) and closed-set dH
 * ``info_gain_analysis`` -- validation of Delta-SI before it is a reward
 * ``protocol``  -- action format (``<zoom>`` / ``<answer>``) and turn texts
-* ``data``      -- training samples, cluster splits, held-out guard
+* ``tasks``     -- answer types (country, multiple choice, open): prompts and judges
+* ``benchmarks`` -- V*Bench / HR-Bench / InfographicVQA converters and metrics
+* ``data``      -- samples (GT CSV or task JSONL), cluster splits, held-out guards
 * ``env``       -- multi-turn zoom episodes (rollouts)
 * ``rewards``   -- accuracy + clipped marginal Delta-SI - visual-token cost
 * ``sft_data``  -- cold-start trajectories from ``info-gain`` rows

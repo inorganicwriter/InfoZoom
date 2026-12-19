@@ -27,7 +27,10 @@ dSI(c | C) = mean_t log P(y*_t | y*_<t, [v, C, c], q) - mean_t log P(y*_t | y*_<
   after the full image (multi-image input, images before the question).
 - **Gold answer.** The canonical country name. A short closed answer is used
   instead of coordinates, because the likelihood of a coordinate string does
-  not track distance error.
+  not track distance error. On benchmark tasks (`--samples`) the target is the
+  gold option letter or the first accepted answer, the question is the task's
+  own, and dH runs over all option letters
+  ([BENCHMARKS.md](BENCHMARKS.md)).
 - **Marginal gain.** With `--steps > 1` the greedy loop adds the best crop and
   rescores the rest given it, so a second crop of content already shown gains
   nothing.

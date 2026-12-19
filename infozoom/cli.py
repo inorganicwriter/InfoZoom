@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
-"""``python -m infozoom``: info-gain, split, build-sft, sft, grpo, eval, router-distill, router-eval."""
+"""``python -m infozoom``: bench-convert, info-gain, split, build-sft, sft, grpo, eval,
+router-distill, router-eval."""
 
 from __future__ import annotations
 
@@ -16,6 +17,7 @@ from infozoom.provenance import write_run_manifest
 from infozoom import data as zdata
 from infozoom import grpo, sft_data
 from infozoom.rewards import ContextScorer, RewardConfig
+from infozoom.tasks import as_task
 
 logger = logging.getLogger(__name__)
 
@@ -24,11 +26,26 @@ logger = logging.getLogger(__name__)
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _samples(args, ids_path: Optional[str]) -> List[zdata.Sample]:
-    samples, skipped = zdata.load_samples(
-        args.gt, args.image_dir, manifest=args.manifest, ids=zdata.read_ids(ids_path),
-    )
+def _samples(args, ids_path: Optional[str], *, need_ids: bool = False) -> List[zdata.Sample]:
+    """Samples from --samples (task JSONL) or --gt/--image-dir (geolocation).
+
+    ``need_ids``: a geolocation run must name its split (``--ids``); a
+    benchmark JSONL is evaluation-only and may be used whole.
+    """
+    ids = zdata.read_ids(ids_path)
+    if getattr(args, "samples", None):
+        if args.gt:
+            raise ValueError("pass either --samples or --gt, not both")
+        samples, skipped = zdata.load_task_samples(args.samples, ids=ids, sources=args.sources)
+    else:
+        if not args.gt or not args.image_dir:
+            raise ValueError("pass --samples (task JSONL) or --gt and --image-dir")
+        if need_ids and ids is None:
+            raise ValueError("pass --ids (the evaluation split) with --gt")
+        samples, skipped = zdata.load_samples(args.gt, args.image_dir, manifest=args.manifest, ids=ids)
     logger.info("%d samples (%s)", len(samples), skipped)
+    if not samples:
+        raise ValueError(f"no samples ({skipped})")
     return samples
 
 
@@ -96,7 +113,7 @@ def _scorer_factory(policy: Any, reward: RewardConfig):
 
     def make(sample: zdata.Sample) -> ContextScorer:
         return ContextScorer.for_adapter(
-            policy.adapter, sample.gold, prompt=reward.scorer_prompt,
+            policy.adapter, as_task(sample), prompt=reward.scorer_prompt,
             reference_context=frozen_full,
         )
     return make
@@ -162,8 +179,11 @@ def cmd_build_sft(args) -> int:
 
 def cmd_sft(args) -> int:
     rows = sft_data.read_jsonl(args.data)
-    samples, _ = zdata.load_samples(args.gt, args.image_dir, manifest=args.manifest,
-                                    ids={r["image_id"] for r in rows})
+    ids = {r["image_id"] for r in rows}
+    if args.samples:
+        samples, _ = zdata.load_task_samples(args.samples, ids=ids)
+    else:
+        samples, _ = zdata.load_samples(args.gt, args.image_dir, manifest=args.manifest, ids=ids)
     _guard(samples, args)
     policy = _policy(args, train=True)
     config = grpo.SFTConfig(
@@ -200,7 +220,7 @@ def cmd_grpo(args) -> int:
 
 
 def cmd_eval(args) -> int:
-    samples = _samples(args, args.ids)
+    samples = _samples(args, args.ids, need_ids=True)
     if args.limit:
         samples = samples[: args.limit]
     policy = _policy(args, train=False)
@@ -279,7 +299,7 @@ def cmd_router_eval(args) -> int:
         raise ValueError("--modes includes router: pass --router (or drop router from --modes)")
     if {"router", "random"} & set(args.modes):
         check_supported(args.model_key or resolve_model_key(args.model))
-    samples = _samples(args, args.ids)
+    samples = _samples(args, args.ids, need_ids=True)
     if args.limit:
         samples = samples[: args.limit]
     adapter = _frozen_adapter(args)
@@ -304,8 +324,12 @@ def cmd_router_eval(args) -> int:
 # ---------------------------------------------------------------------------
 
 def _data_args(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--gt", required=True, help="Ground-truth CSV (image_id, country, latitude, longitude)")
-    p.add_argument("--image-dir", required=True)
+    p.add_argument("--samples", default=None,
+                   help="Task JSONL (bench-convert output) instead of --gt/--image-dir")
+    p.add_argument("--sources", nargs="+", default=None,
+                   help="With --samples: keep only these benchmarks (e.g. vstar hrbench_4k)")
+    p.add_argument("--gt", default=None, help="Ground-truth CSV (image_id, country, latitude, longitude)")
+    p.add_argument("--image-dir", default=None)
     p.add_argument("--manifest", default=None, help="Image manifest CSV (image_id, file_name / relative_path)")
     p.add_argument("--holdout-gt", default=None, help="Held-out GT CSV (default: im2gps3k)")
     p.add_argument("--allow-holdout", action="store_true", help="Allow held-out images (deliberate ablation only)")
@@ -345,8 +369,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m infozoom", description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    from infozoom import info_gain_cli
+    from infozoom import benchmarks, info_gain_cli
 
+    benchmarks.add_parser(sub)
     info_gain_cli.add_parser(sub)
 
     p = sub.add_parser("split", help="Cluster-level train/val split of a GT file")
@@ -408,7 +433,7 @@ def build_parser() -> argparse.ArgumentParser:
     _data_args(p)
     _model_args(p)
     _reward_args(p)
-    p.add_argument("--ids", required=True)
+    p.add_argument("--ids", default=None, help="Evaluation ids (required with --gt)")
     p.add_argument("--lora", default=None, help="LoRA directory (omit for the base model)")
     p.add_argument("--output", required=True)
     p.add_argument("--limit", type=int, default=None)
@@ -445,7 +470,7 @@ def build_parser() -> argparse.ArgumentParser:
     _data_args(p)
     _model_args(p)
     _merge_args(p, with_mode=False)
-    p.add_argument("--ids", required=True)
+    p.add_argument("--ids", default=None, help="Evaluation ids (required with --gt)")
     p.add_argument("--modes", nargs="+", default=["full", "router", "random", "lowres"],
                    choices=["full", "router", "random", "lowres"])
     p.add_argument("--keep-ratios", type=float, nargs="+", default=[0.25, 0.5, 0.75])

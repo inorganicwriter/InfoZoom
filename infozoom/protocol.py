@@ -6,7 +6,8 @@ The policy sees the full photo and replies with exactly one action:
 * ``<zoom>[x1, y1, x2, y2]</zoom>`` -- coordinates are fractions of the
   ORIGINAL photo (not of the last crop), so every zoom is comparable with
   the Delta-SI crops of ``info-gain``;
-* ``<answer>country</answer>``.
+* ``<answer>...</answer>``: a country name, an option letter or a short
+  answer, depending on the task (``tasks.TaskSpec``).
 
 Each zoom returns the crop as a new user turn (image first, then a short
 text with the remaining budget).  The first action tag in a reply counts.
@@ -29,15 +30,16 @@ AGENT_PROMPT = (
     "To answer, reply with <answer>country name</answer>.\n"
     "Reply with exactly one action. You can zoom at most {max_zooms} times."
 )
+DEFAULT_HINT = "country name"
 OBSERVATION_TEXT = "Zoomed view of [{box}]. Zooms left: {left}. Reply with exactly one action."
 FINAL_OBSERVATION_TEXT = (
-    "Zoomed view of [{box}]. No zooms left: answer now with <answer>country name</answer>."
+    "Zoomed view of [{box}]. No zooms left: answer now with <answer>{hint}</answer>."
 )
 INVALID_TEXT = (
     "Invalid action. Reply with <zoom>[x1, y1, x2, y2]</zoom> or "
-    "<answer>country name</answer>. Zooms left: {left}."
+    "<answer>{hint}</answer>. Zooms left: {left}."
 )
-NO_ZOOM_LEFT_TEXT = "No zooms left: answer now with <answer>country name</answer>."
+NO_ZOOM_LEFT_TEXT = "No zooms left: answer now with <answer>{hint}</answer>."
 
 _ACTION = re.compile(
     r"<(?P<tag>zoom|answer)>\s*(?P<body>.*?)\s*</(?P=tag)>",
@@ -100,9 +102,9 @@ def first_user_message(prompt: str) -> Dict[str, Any]:
     return {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": prompt}]}
 
 
-def observation_message(box: Box, zooms_left: int) -> Dict[str, Any]:
+def observation_message(box: Box, zooms_left: int, hint: str = DEFAULT_HINT) -> Dict[str, Any]:
     template = OBSERVATION_TEXT if zooms_left > 0 else FINAL_OBSERVATION_TEXT
-    text = template.format(box=format_box(box), left=zooms_left)
+    text = template.format(box=format_box(box), left=zooms_left, hint=hint)
     return {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": text}]}
 
 
@@ -128,11 +130,18 @@ def count_image_slots(messages: Sequence[Dict[str, Any]]) -> int:
     )
 
 
+def correction_text(zooms_left: int, hint: str = DEFAULT_HINT) -> str:
+    if zooms_left > 0:
+        return INVALID_TEXT.format(left=zooms_left, hint=hint)
+    return NO_ZOOM_LEFT_TEXT.format(hint=hint)
+
+
 def build_conversation(
     actions: Sequence[Tuple[str, Optional[Box], str]],
     *,
     max_zooms: int,
     prompt: Optional[str] = None,
+    hint: str = DEFAULT_HINT,
 ) -> List[Tuple[List[Dict[str, Any]], str, int]]:
     """Turn-by-turn contexts for a scripted trajectory (SFT).
 
@@ -149,5 +158,5 @@ def build_conversation(
         messages.append(text_message("assistant", text))
         if kind == "zoom":
             zooms += 1
-            messages.append(observation_message(box, max_zooms - zooms))
+            messages.append(observation_message(box, max_zooms - zooms, hint))
     return turns

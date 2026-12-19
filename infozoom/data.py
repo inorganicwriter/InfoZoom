@@ -1,15 +1,24 @@
 # -*- coding: utf-8 -*-
-"""Training samples, cluster-level splits and the held-out guard.
+"""Samples, cluster-level splits and the held-out guards.
 
-Training only needs an image and its gold country; it does not read model
-predictions.  Splits are made at the level of geographic clusters, so nearby
-views of one place never fall on both sides.  im2gps3k is the held-out
-test set: any overlap with it stops training unless explicitly allowed.
+Two sources give samples:
+
+* a geolocation GT CSV (``load_samples``): an image and its gold country;
+* a task JSONL (``load_task_samples``), written by ``infozoom.benchmarks``
+  for V*Bench, HR-Bench and InfoVQA: question, options or accepted answers
+  and the gold answer of every image (see ``tasks``).
+
+Training only needs the image and the task; it does not read model
+predictions.  Geolocation splits are made at the level of geographic
+clusters, so nearby views of one place never fall on both sides.  im2gps3k
+is the held-out test set, and benchmark samples are evaluation-only: any of
+them in a training set stops training unless explicitly allowed.
 """
 
 from __future__ import annotations
 
 import csv
+import json
 import random
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -34,6 +43,17 @@ class Sample:
     cluster_id: str
     latitude: Optional[float] = None
     longitude: Optional[float] = None
+    # Task (see ``tasks.TaskSpec``); the defaults are geolocation.
+    answer_type: str = "country"
+    question: Optional[str] = None
+    choices: Optional[List[str]] = None
+    answers: Optional[List[str]] = None
+    # Benchmark metadata.
+    source: Optional[str] = None           # e.g. vstar, hrbench_4k, infovqa
+    category: Optional[str] = None
+    group: Optional[str] = None            # HR-Bench cycle: accuracy is averaged over groups
+    target_boxes: Optional[List[List[float]]] = None   # annotated evidence, normalised x1y1x2y2
+    eval_only: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -150,6 +170,63 @@ def load_samples(
     return samples, skipped
 
 
+def load_task_samples(
+    path: str | Path,
+    *,
+    ids: Optional[Iterable[str]] = None,
+    sources: Optional[Iterable[str]] = None,
+) -> Tuple[List[Sample], Dict[str, int]]:
+    """Samples from a task JSONL (one sample per line, in file order).
+
+    Required keys: ``image_id``, ``image_path`` (absolute, or relative to the
+    JSONL file), ``answer_type`` and ``gold``; a choice task also needs
+    ``question`` and ``choices``, an open task ``question`` (``answers``
+    defaults to ``[gold]``).  Other ``Sample`` fields are optional.  Rows
+    whose image is missing are skipped.
+    """
+    from infozoom.tasks import TaskSpec
+
+    root = Path(path).parent
+    wanted = set(ids) if ids is not None else None
+    wanted_sources = set(sources) if sources else None
+    fields = set(Sample.__dataclass_fields__)
+    samples: List[Sample] = []
+    skipped = {"not_selected": 0, "no_image": 0}
+    seen: Set[str] = set()
+    with Path(path).open(encoding="utf-8") as handle:
+        for line_no, line in enumerate(handle, start=1):
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            image_id = str(row.get("image_id") or "").strip()
+            if not image_id:
+                raise ValueError(f"{path}:{line_no}: no image_id")
+            if image_id in seen:
+                raise ValueError(f"{path}:{line_no}: duplicate image_id {image_id!r}")
+            seen.add(image_id)
+            if (wanted is not None and image_id not in wanted) or (
+                wanted_sources is not None and row.get("source") not in wanted_sources
+            ):
+                skipped["not_selected"] += 1
+                continue
+            image_path = Path(str(row.get("image_path") or ""))
+            if not image_path.is_absolute():
+                image_path = root / image_path
+            if not image_path.is_file():
+                skipped["no_image"] += 1
+                continue
+            data = {k: v for k, v in row.items() if k in fields}
+            data.update(image_id=image_id, image_path=str(image_path), gold=str(row["gold"]))
+            data.setdefault("cluster_id", f"image:{image_id}")
+            sample = Sample(**data)
+            try:
+                TaskSpec.from_sample(sample)
+            except ValueError as exc:
+                raise ValueError(f"{path}:{line_no}: {exc}") from None
+            samples.append(sample)
+    return samples, skipped
+
+
 def holdout_overlap(ids: Iterable[str], holdout_gt: Optional[str | Path]) -> List[str]:
     """Ids that also belong to the held-out test set (im2gps3k)."""
     if not holdout_gt or not Path(holdout_gt).exists():
@@ -175,14 +252,23 @@ def assert_trainable(
     holdout_gt: Optional[str | Path] = None,
     allow_holdout: bool = False,
 ) -> None:
-    """Refuse to train on held-out test images.
+    """Refuse to train on held-out test images and benchmark items.
 
-    The held-out GT file must exist: a missing file (a wrong ``--holdout-gt``
-    or a run from another directory) would otherwise pass every image.
+    With geolocation samples the held-out GT file must exist: a missing file
+    (a wrong ``--holdout-gt`` or a run from another directory) would
+    otherwise pass every image.
     """
     if not samples:
         raise ValueError("no training samples")
     if allow_holdout:
+        return
+    eval_only = [s.image_id for s in samples if getattr(s, "eval_only", False)]
+    if eval_only:
+        raise ValueError(
+            f"{len(eval_only)} training samples are evaluation-only benchmark items "
+            f"(e.g. {eval_only[:3]}); pass allow_holdout only for a deliberate ablation"
+        )
+    if not any(getattr(s, "answer_type", "country") == "country" for s in samples):
         return
     reference = Path(holdout_gt) if holdout_gt else default_holdout_gt()
     if reference is None or not reference.exists():

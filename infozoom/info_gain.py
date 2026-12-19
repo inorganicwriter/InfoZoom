@@ -287,6 +287,7 @@ class InfoGainResult:
     entropy: Dict[str, Any] = field(default_factory=dict)
     valid: bool = True
     errors: List[str] = field(default_factory=list)
+    task: Optional[Dict[str, Any]] = None    # non-country tasks: tasks.TaskSpec.to_dict()
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -322,7 +323,7 @@ def _crop_scores(
 def analyze_image(
     adapter: Any,
     image: Any,
-    answer: str,
+    answer: Any,
     candidates: Sequence[CropCandidate],
     *,
     image_id: str = "",
@@ -340,13 +341,28 @@ def analyze_image(
     * ``generate``: greedy short answers for the base image and for the
       top-gain, bottom-gain, highest-SI clue and a random box of the top
       crop's size, to test whether the gain predicts a better answer.
-    * ``entropy_answers``: closed-set entropy drop for the top crop.
+    * ``entropy_answers``: closed-set entropy drop for the top crop.  A
+      multiple-choice task always uses its option letters.
+
+    ``answer`` is a gold country or a ``tasks.TaskSpec``; a non-country task
+    scores its own question (``TaskSpec.scorer_prompt``) instead of
+    ``prompt``.
     """
+    from infozoom.tasks import as_task
+
+    task = as_task(answer)
+    prompt = task.scorer_prompt(prompt)
+    answer = task.target()
+    if task.closed_set():
+        entropy_answers = task.closed_set()
     image = image.convert("RGB") if getattr(image, "mode", "RGB") != "RGB" else image
     crops = {cand.candidate_id: crop_image(image, cand.box) for cand in candidates}
     errors: List[str] = []
     base = score_answer(adapter, [image], prompt, answer)
-    result = InfoGainResult(image_id=image_id, gold_answer=answer, base=base.to_dict())
+    result = InfoGainResult(
+        image_id=image_id, gold_answer=answer, base=base.to_dict(),
+        task=task.to_dict() if task.answer_type != "country" else None,
+    )
 
     step_one = _crop_scores(adapter, image, [], base, candidates, crops, prompt, answer, errors)
     for cand in candidates:
@@ -381,7 +397,7 @@ def analyze_image(
 
     if generate and selectable:
         result.generation = _generation_check(
-            adapter, image, answer, selectable, step_one, crops, prompt,
+            adapter, image, task, selectable, step_one, crops, prompt,
             max_new_tokens=max_new_tokens, seed=seed,
         )
 
@@ -406,7 +422,7 @@ def analyze_image(
 def _generation_check(
     adapter: Any,
     image: Any,
-    answer: str,
+    task: Any,
     selectable: Sequence[CropCandidate],
     step_one: Dict[str, Dict[str, Any]],
     crops: Dict[str, Any],
@@ -442,6 +458,6 @@ def _generation_check(
         output[name] = {
             "candidate_id": cid,
             "answer": text,
-            "correct": country_matches(text, answer),
+            "correct": task.is_correct(text),
         }
     return output

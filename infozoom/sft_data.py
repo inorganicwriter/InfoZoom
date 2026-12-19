@@ -15,7 +15,9 @@ answered correctly with the photo alone and with the top crop.  Rules:
   would teach guessing.
 
 Boxes are the padded crop boxes that were scored, rounded to two decimals,
-exactly as the policy would write them.
+exactly as the policy would write them.  A row of a non-country task keeps
+its ``task`` (``tasks.TaskSpec.to_dict()``), which gives the prompt and the
+answer format of the trajectory.
 """
 
 from __future__ import annotations
@@ -26,6 +28,12 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from infozoom import protocol
+from infozoom.tasks import TaskSpec
+
+
+def row_task(row: Dict[str, Any]) -> TaskSpec:
+    """Task of an info-gain or SFT row (geolocation when it has none)."""
+    return TaskSpec.from_dict(row.get("task"), gold=str(row.get("gold") or row.get("gold_answer") or ""))
 
 
 def plan_actions(
@@ -89,6 +97,7 @@ def build_sft_rows(
             "image_id": image_id,
             "image_path": image_paths[image_id],
             "gold": row["gold_answer"],
+            "task": row.get("task"),
             "kind": kind,
             "max_zooms": int(max_zooms),
             "actions": [
@@ -125,9 +134,10 @@ def export_messages(
 
     actions = row_actions(row)
     max_zooms = int(row.get("max_zooms", 3))
+    task = row_task(row)
     images = [row["image_path"]]
     messages: List[Dict[str, str]] = [
-        {"role": "user", "content": "<image>" + protocol.agent_prompt(max_zooms)}
+        {"role": "user", "content": "<image>" + task.agent_prompt(max_zooms)}
     ]
     zooms = 0
     with Image.open(row["image_path"]) as source:
@@ -143,7 +153,7 @@ def export_messages(
         path.parent.mkdir(parents=True, exist_ok=True)
         crop_image(photo, crop_box).save(path, quality=95)
         images.append(str(path))
-        observation = protocol.observation_message(crop_box, max_zooms - zooms)
+        observation = protocol.observation_message(crop_box, max_zooms - zooms, task.answer_hint())
         messages.append({"role": "user", "content": "<image>" + observation["content"][1]["text"]})
     return {"messages": messages, "images": images}
 

@@ -6,7 +6,9 @@ zoom protocol, greedily decodes the answer, and measures the entropy (nats) of
 the predictive distribution at every answer token (the tokens before
 ``</answer>``).  The largest of those entropies is the gate statistic: a
 country name is uncertain if any of its tokens is.  At or below the threshold
-the episode ends with that answer and no zoom.
+the episode ends with that answer and no zoom.  For a multiple-choice task the
+answer is a single letter, so the statistic is the entropy over the next token
+at the letter.
 
 Calibration matters: confident-but-wrong answers ("visual laziness") pass the
 gate.  ``gate_sweep`` therefore reports, for every threshold, the pass rate,
@@ -21,7 +23,6 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from typing import Any, Dict, List, Optional, Sequence
 
-from infozoom.info_gain import country_matches
 from infozoom.adapter import append_input_tokens
 from infozoom import protocol
 
@@ -38,6 +39,7 @@ class GateResult:
     n_answer_tokens: int
     prompt_tokens: int
     correct: Optional[bool] = None
+    score: Optional[float] = None      # accuracy reward of the gate answer
     passed: bool = False
     generated_tokens: int = 0          # decoded tokens (prefix excluded)
     latency_s: Optional[float] = None  # wall time of the gate pass
@@ -138,6 +140,11 @@ def gate_sweep(
     return rows
 
 
-def score_gate(result: GateResult, gold: str) -> GateResult:
-    result.correct = bool(result.answer is not None and country_matches(result.answer, gold))
+def score_gate(result: GateResult, gold: Any) -> GateResult:
+    """Judge the gate answer (``gold``: a country or a ``tasks.TaskSpec``)."""
+    from infozoom.tasks import as_task
+
+    task = as_task(gold)
+    result.correct = bool(result.answer is not None and task.is_correct(result.answer))
+    result.score = task.score(result.answer)
     return result

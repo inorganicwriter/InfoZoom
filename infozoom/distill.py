@@ -26,7 +26,8 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from infozoom.info_gain import INFO_GAIN_PROMPT, country_matches
+from infozoom.info_gain import INFO_GAIN_PROMPT
+from infozoom.tasks import as_task
 from infozoom.router import (
     Region,
     TokenRouter,
@@ -334,16 +335,21 @@ def encoding_eval(
     max_new_tokens: int = 16,
     output_path: Optional[str | Path] = None,
 ) -> Dict[str, Any]:
-    """Gold log-likelihood, accuracy and tokens per encoding configuration."""
+    """Gold log-likelihood, accuracy and tokens per encoding configuration.
+
+    Each sample is asked its own task question (geolocation: ``prompt``).
+    """
     from infozoom.compress import VisualCompressor
 
     handle = Path(output_path).open("w", encoding="utf-8") if output_path else None
     rows_out: List[Dict[str, Any]] = []
     try:
         for sample in samples:
+            task = as_task(sample)
+            sample_prompt = task.scorer_prompt(prompt)
             image = _load_image(sample.image_path)
             adapter.visual_compressor = None
-            full_inputs = adapter.build_inputs([image], prompt)
+            full_inputs = adapter.build_inputs([image], sample_prompt)
             n_full = int(adapter.image_token_indices(full_inputs).size)
             for config in configs:
                 adapter.visual_compressor = None
@@ -356,10 +362,10 @@ def encoding_eval(
                         window=window, mode=config.mode,
                     )
                 elif config.mode == "lowres":
-                    small, _ = downscale_to_tokens(adapter, image, prompt,
+                    small, _ = downscale_to_tokens(adapter, image, sample_prompt,
                                                    int(round(config.keep_ratio * n_full)))
-                    inputs = adapter.build_inputs([small], prompt)
-                logp = np.asarray(adapter.answer_logprobs(inputs, sample.gold), dtype=np.float64)
+                    inputs = adapter.build_inputs([small], sample_prompt)
+                logp = np.asarray(adapter.answer_logprobs(inputs, task.target()), dtype=np.float64)
                 started = time.perf_counter()
                 text = adapter.generate(inputs, max_new_tokens=max_new_tokens, unmodified=True)
                 latency = time.perf_counter() - started
@@ -374,7 +380,11 @@ def encoding_eval(
                     "image_id": sample.image_id, "config": config.name, "mode": config.mode,
                     "keep_ratio": config.keep_ratio, "gold": sample.gold,
                     "logp_mean": float(logp.mean()), "answer": text,
-                    "correct": bool(country_matches(text, sample.gold)),
+                    "correct": bool(task.is_correct(text)),
+                    "score": float(task.score(text)),
+                    "source": getattr(sample, "source", None),
+                    "category": getattr(sample, "category", None),
+                    "group": getattr(sample, "group", None),
                     "image_tokens": image_tokens, "image_tokens_full": n_full,
                     "prompt_tokens": prompt_tokens, "latency_s": latency,
                 }
@@ -390,6 +400,8 @@ def encoding_eval(
 
 def summarize_encoding(rows: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Per configuration means, with the paired log-likelihood change vs full."""
+    from infozoom.benchmarks import benchmark_metrics
+
     by_config: Dict[str, List[Dict[str, Any]]] = {}
     for row in rows:
         by_config.setdefault(row["config"], []).append(row)
@@ -409,5 +421,6 @@ def summarize_encoding(rows: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
             "image_token_share": float(np.mean([r["image_tokens"] / max(r["image_tokens_full"], 1) for r in items])),
             "prompt_tokens_mean": float(np.mean([r["prompt_tokens"] for r in items])),
             "latency_mean_s": float(np.mean([r["latency_s"] for r in items])),
+            "benchmarks": benchmark_metrics(items) if any(r.get("source") for r in items) else None,
         })
     return sorted(out, key=lambda r: (r["mode"] != "full", r["keep_ratio"], r["mode"]))

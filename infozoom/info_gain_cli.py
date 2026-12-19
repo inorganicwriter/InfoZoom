@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
 """``python -m infozoom info-gain``: crop information gain (Delta-SI).
 
-Images and gold countries come from the GT CSV.  Self-reported clue boxes are
+Samples come from a geolocation GT CSV (``--gt``, gold countries) or from a
+task JSONL (``--samples``, bench-convert output: multiple-choice and open
+questions, each scored with its own question).  Self-reported clue boxes are
 optional: a JSONL file with one row per image,
 ``{"image_id": ..., "clues": [{"clue_id": ..., "bbox": [x1, y1, x2, y2], "si": ...}]}``
 in normalised coordinates, for example the clue boxes a model reported in a
@@ -19,10 +21,11 @@ from types import SimpleNamespace
 from typing import Dict, List, Optional
 
 from infozoom.adapter import ModelAdapter, resolve_model_key
-from infozoom.data import load_samples, read_ids
+from infozoom.data import load_samples, load_task_samples, read_ids
 from infozoom.gpu import visible_gpu_max_memory
 from infozoom.info_gain import INFO_GAIN_PROMPT, analyze_image, build_candidates
 from infozoom.provenance import write_run_manifest
+from infozoom.tasks import as_task
 
 logger = logging.getLogger(__name__)
 
@@ -68,7 +71,18 @@ def _image_seed(base_seed: int, image_id: str) -> int:
 def cmd_info_gain(args) -> int:
     from PIL import Image
 
-    all_samples, skipped_load = load_samples(args.gt, args.image_dir, manifest=args.manifest)
+    args.samples = getattr(args, "samples", None)
+    args.sources = getattr(args, "sources", None)
+    if bool(args.samples) == bool(args.gt):
+        logger.error("Pass either --samples (task JSONL) or --gt with --image-dir")
+        return 1
+    if args.samples:
+        all_samples, skipped_load = load_task_samples(args.samples, sources=args.sources)
+    else:
+        if not args.image_dir:
+            logger.error("--gt needs --image-dir")
+            return 1
+        all_samples, skipped_load = load_samples(args.gt, args.image_dir, manifest=args.manifest)
     clue_map = read_clues(args.clues)
     if args.clues:
         missing = sum(1 for s in all_samples if s.image_id not in clue_map)
@@ -92,7 +106,8 @@ def cmd_info_gain(args) -> int:
     )
     entropy_answers: List[str] = []
     if args.entropy_candidates:
-        counts = Counter(s.gold for s in all_samples)
+        # Countries only; a choice task uses its own option letters.
+        counts = Counter(s.gold for s in all_samples if s.answer_type == "country")
         entropy_answers = [c for c, _ in counts.most_common(int(args.entropy_candidates))]
 
     adapter = ModelAdapter(model_key, model_path=args.model)
@@ -123,7 +138,7 @@ def cmd_info_gain(args) -> int:
                 with Image.open(sample.image_path) as source:
                     image = source.convert("RGB")
                 result = analyze_image(
-                    adapter, image, sample.gold, candidates,
+                    adapter, image, as_task(sample), candidates,
                     image_id=sample.image_id,
                     prompt=prompt,
                     steps=args.steps,
@@ -139,6 +154,8 @@ def cmd_info_gain(args) -> int:
             row = result.to_dict()
             row.update({
                 "model_key": model_key,
+                "source": sample.source,
+                "category": sample.category,
                 "cluster_id": sample.cluster_id,
                 "image_size": list(image.size),
                 "n_clues": len(clues),
@@ -159,6 +176,7 @@ def cmd_info_gain(args) -> int:
         model_revision=adapter.model_revision,
         dataset={
             "gt": args.gt,
+            "samples": args.samples,
             "clues": args.clues,
             "clue_boxes": bool(args.clues),
             "image_ids": [s.image_id for s in samples],
@@ -187,8 +205,10 @@ def add_parser(sub) -> None:
     p = sub.add_parser(
         "info-gain", help="Crop information gain (Delta-SI) of clue, grid and random crops",
     )
-    p.add_argument("--gt", required=True, help="Ground Truth CSV (image_id, country, ...)")
-    p.add_argument("--image-dir", required=True, help="Image directory")
+    p.add_argument("--samples", default=None, help="Task JSONL (bench-convert output) instead of --gt")
+    p.add_argument("--sources", nargs="+", default=None, help="With --samples: keep only these benchmarks")
+    p.add_argument("--gt", default=None, help="Ground Truth CSV (image_id, country, ...)")
+    p.add_argument("--image-dir", default=None, help="Image directory (with --gt)")
     p.add_argument("--manifest", default=None, help="Image manifest CSV (file_name / relative_path)")
     p.add_argument("--clues", default=None,
                    help="Clue-box JSONL (self-reported regions); without it only grid crops are scored")
@@ -198,7 +218,8 @@ def add_parser(sub) -> None:
     p.add_argument("--output", required=True, help="Output directory (info_gain.jsonl, resumable)")
     p.add_argument("--ids", default=None, help="Manifest CSV with image_id, or one id per line")
     p.add_argument("--limit", type=int, default=None)
-    p.add_argument("--prompt-file", default=None, help="Override the fixed short-answer question")
+    p.add_argument("--prompt-file", default=None,
+                   help="Override the fixed geolocation question (other tasks use their own)")
     p.add_argument("--grid", type=int, default=3, help="Grid candidates per side (0 = none)")
     p.add_argument("--random-per-clue", type=int, default=2, help="Size-matched random boxes per clue box")
     p.add_argument("--pad", type=float, default=0.1, help="Relative padding of clue boxes")

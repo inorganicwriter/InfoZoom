@@ -44,7 +44,9 @@ Every drop is counted in the printed summary.
 | `--max-answer-words` | 8 | Captions and long answers cannot be scored by exact match or ANLS (0 keeps all). |
 | `--max-box-area A` | off | Keeps rows whose evidence (the box enclosing all `bboxs`) covers at most `A` of the image. A small region is where a zoom can help. |
 | `--per-dataset N` | off | About `N` rows per dataset. Whole images are drawn, so the questions about one image stay together. Use it to balance the datasets. |
+| `--min-scale S` | off | Keeps images with at least `S` times the pixels of the model's image budget (`--model-key`, default `qwen4`: 560 tokens of 32×32 px = 573,440 px). Below 1 the photo is not downscaled at all, so zooming adds no detail. Every row that reaches this check is counted by scale (`scale_0-1`, `scale_1-2`, …, `scale_16+`), with or without the option, so the distribution is visible before choosing `S`. |
 | `--exclude F...` | off | Benchmark task JSONL files. A training image with the same bytes as a benchmark image is dropped: file sizes are compared first, then SHA-1. Pass every benchmark you report. |
+| `--near-duplicate` | off | With `--exclude`: also drops resized or recompressed copies of a benchmark image (64-bit difference hash within `--max-hash-distance` bits, default 4, and the same aspect ratio within 2%). Counted as `benchmark_near_duplicate`. Crops of a benchmark image are not caught. |
 | missing image | always | Counted as `no_image`. |
 
 On the real metadata of eight subsets (35k rows), 3% of rows were longer than
@@ -79,9 +81,9 @@ or object pair.
 python -m infozoom train-convert viscot --root data/viscot/metadata \
   --image-dir data/viscot/cot --output data/train/viscot.jsonl \
   --datasets textvqa docvqa infographicsvqa dude sroie gqa v7w \
-  --max-box-area 0.1 --per-dataset 5000 \
-  --exclude data/benchmarks/vstar.jsonl data/benchmarks/hrbench_4k.jsonl \
-            data/benchmarks/hrbench_8k.jsonl data/benchmarks/infovqa_val.jsonl
+  --max-box-area 0.1 --per-dataset 5000 --near-duplicate \
+  --exclude data/tasks/vstar.jsonl data/tasks/hrbench_4k.jsonl \
+            data/tasks/hrbench_8k.jsonl data/tasks/infovqa_val.jsonl
 python -m infozoom train-convert geo --root data/imageo/ground_truth.csv \
   --image-dir data/imageo/images --manifest data/imageo/sample_manifest.csv \
   --output data/train/imageo.jsonl
@@ -131,9 +133,14 @@ python -m infozoom select --info-gain .../info_gain.jsonl \
 ## Not covered
 
 - **Image resolution.** Visual-CoT images are mostly at most about 1000 px on
-  the long side. Documents and infographics are the exception. The
-  high-resolution benchmarks (V*Bench, HR-Bench) therefore test transfer.
-  No high-resolution training set is converted yet.
+  the long side. Documents and infographics are the exception. Two steps
+  follow from this:
+  - `--min-scale` keeps the large-image part of the mix, where zooming adds
+    detail (for example `--min-scale 2` for documents and infographics).
+    Read the `scale_*` counts of a run without it first.
+  - V*Bench and HR-Bench 4K/8K are reported as out-of-distribution tests:
+    their images are far larger than any training image. The paper says so.
+    No separate high-resolution training set is used.
 - **Untested folders.** Only the metadata format was checked against the
   real files. The image folders follow the Visual-CoT README. The
   `flickr30k`, `gqa`, `v7w`, `openimages` and `textcap` metadata and the

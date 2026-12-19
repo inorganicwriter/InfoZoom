@@ -32,9 +32,20 @@ Details:
   entropy over the answer tokens.
 - **DeepEyes reward.** It follows DeepEyes (arXiv 2505.14362, Eq. 2): the
   tool reward is paid only when the answer is right and a tool was used. The
-  paper gives no values for the terms. `--tool-bonus` sets the bonus; report
-  the value used. DeepEyes allows up to 6 tool calls. Here every method
-  shares `--max-zooms`.
+  paper gives no values for the terms. `--tool-bonus` sets the bonus. The
+  main run uses 0.5, half of a correct answer's reward. Sensitivity runs use
+  0.2 and 1.0, with everything else the same:
+
+  ```bash
+  for bonus in 0.2 0.5 1.0; do
+    python -m infozoom grpo ... --no-info-reward --lambda-cost 0 \
+      --tool-bonus $bonus --output runs/deepeyes_bonus$bonus
+  done
+  ```
+
+  Report all three. If the bonus changes the ranking against InfoZoom, say
+  so. DeepEyes allows up to 6 tool calls. Here every method shares
+  `--max-zooms`.
 - **Box-supervised SFT** needs `target_boxes`: Visual-CoT training rows
   have them, geolocation rows do not. Each row zooms once on the box that
   encloses all evidence boxes, padded by `--box-pad` (default 10% of its
@@ -72,7 +83,7 @@ How these differ from the original methods:
   attention output.
 
 ```bash
-python -m infozoom router-eval --samples data/benchmarks/vstar.jsonl \
+python -m infozoom router-eval --samples data/tasks/vstar.jsonl \
   --model "$QWEN4_PATH" --model-key qwen4 --router $OUT/router_r1/router.pt \
   --modes full router random fastv visionzip qsa lowres --keep-ratios 0.25 0.5 0.75 \
   --output runs/router_eval_vstar

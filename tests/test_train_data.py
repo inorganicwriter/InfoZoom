@@ -173,3 +173,46 @@ def test_source_weights_parsing():
         ["grpo", "--samples", "a.jsonl", "b.jsonl", "--model", "m", "--train-ids", "t.csv", "--output", "o",
          "--source-weights", "geo=1", "viscot_textvqa=2"])
     assert parsed.samples == ["a.jsonl", "b.jsonl"] and parsed.source_weights == ["geo=1", "viscot_textvqa=2"]
+
+
+def _textured(seed, size=(320, 240)):
+    import numpy as np
+
+    rng = np.random.default_rng(seed)
+    small = (rng.random((12, 16, 3)) * 255).astype("uint8")
+    return Image.fromarray(small).resize(size, Image.BICUBIC)
+
+
+def test_near_duplicate_exclusion_catches_resized_copies(tmp_path):
+    bench = tmp_path / "bench"
+    bench.mkdir()
+    _textured(1).save(bench / "b.png")
+    (bench / "tasks.jsonl").write_text(json.dumps({"image_path": "b.png"}) + "\n", encoding="utf-8")
+    train = tmp_path / "train"
+    train.mkdir()
+    _textured(1).save(train / "same.png")
+    _textured(1).resize((160, 120)).save(train / "small.jpg", quality=70)
+    _textured(2).save(train / "other.png")
+    _textured(1).resize((320, 120)).save(train / "stretched.png")
+    exact_only = train_data.ImageExclusion([bench / "tasks.jsonl"])
+    near = train_data.ImageExclusion([bench / "tasks.jsonl"], near_duplicate=True)
+    assert exact_only.match(train / "same.png") == "exact" and exact_only.match(train / "small.jpg") is None
+    assert near.match(train / "same.png") == "exact" and near.match(train / "small.jpg") == "near"
+    assert near.match(train / "other.png") is None
+    # Same thumbnail hash but another aspect ratio: not a copy.
+    assert near.match(train / "stretched.png") is None
+
+
+def test_viscot_min_scale_keeps_large_images(viscot, capsys):
+    # The fixture images are 100x50 pixels; the Qwen4 budget is 573,440 pixels.
+    meta = viscot.meta
+    big = viscot.cot / "textvqa" / "big.jpg"
+    Image.new("RGB", (2000, 1500), (5, 5, 5)).save(big)
+    _viscot(meta, "textvqa", [
+        _item("what brand?", "nokia", "t1.jpg", "textvqa"),
+        _item("tiny text?", "ok", "big.jpg", "textvqa", size=(2000, 1500), box=(0, 0, 50, 50)),
+    ])
+    _, samples = _convert(viscot, "scale.jsonl", "--datasets", "textvqa", "--min-scale", "4")
+    counts = json.loads(capsys.readouterr().out)["counts"]
+    assert set(samples) == {"viscot_textvqa_1"}
+    assert counts["small_image"] == 1 and counts["scale_0-1"] == 1 and counts["scale_4-8"] == 1

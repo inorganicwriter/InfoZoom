@@ -114,7 +114,7 @@ option. `judge` does the same after evaluation, so the numbers can be
 reported both ways:
 
 ```bash
-python -m infozoom judge --rows runs/eval_ours --samples data/benchmarks/vstar.jsonl \
+python -m infozoom judge --rows runs/eval_ours --samples data/tasks/vstar.jsonl \
   --output runs/eval_ours_judged --api-base http://localhost:8000/v1 --model <judge-model>
 ```
 

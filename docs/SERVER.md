@@ -21,6 +21,71 @@ Without the second machine everything also runs on the L20 machine with
 `--rollout-engine hf` (the default). That is slow: HF `generate`, one
 episode at a time.
 
+## 0. First-run checklist
+
+Run these in order before any training. Each step settles something that
+local tests on tiny checkpoints cannot. Keep the JSON outputs under
+`data/experiments/probes/`; they decide the flags of later runs.
+
+1. **Architecture probe** (L20 machine; meta device, no GPU):
+
+   ```bash
+   python scripts/probe_model_architecture.py --model-key qwen4 --instantiate \
+     --output data/experiments/probes/qwen4_architecture.json
+   ```
+
+   - Check `sparse_attention` (indexer budget and compress ratio) and the
+     layer mix ([INFO_GAIN.md](INFO_GAIN.md) §5).
+   - Check `per_layer_embedding`: `ple_layer_ids`, `ngram_vocab_size_base`
+     and `ple_embed_dim`.
+2. **PLE offload decision.** The tables hold about
+   `ngram_vocab_size_base x ple_embed_dim` entries per PLE part.
+   - If they are larger than a few GB, add `--ple-offload` to every HF
+     command (`info-gain`, `sft`, `grpo`, `eval`, `router-distill`).
+   - The manifest of the first run records `ple_offloaded_bytes`; compare it
+     with the estimate.
+3. **QSA indexer timing and spot check** (one photo, any short question):
+
+   ```bash
+   python scripts/bench_qsa_indexer.py --model "$QWEN4_PATH" --image photo.jpg \
+     --max-memory-gpu 40GiB
+   ```
+
+   - It times one prefill with the transformers loop and with the batched
+     indexer, and exits 0 only when the log-probabilities are identical.
+   - If the indexer source does not match the checked version, it exits 1
+     with `unchecked transformers indexer source`. The batched indexer then
+     stays off (`qsa_indexer: original` in manifests), which is correct but
+     slow. Check that transformers is 5.16.1, or compare the new source
+     with `infozoom/qsa_fast.py` before raising `CHECKED_SOURCE_SHA1`.
+   - Use `--exact-indexer` on later runs only if this check fails.
+4. **vLLM probe** (section 1 below). It must pass before
+   `--rollout-engine vllm`. If it cannot pass, train with
+   `--rollout-engine hf`.
+5. **Full benchmark conversions** ([BENCHMARKS.md](BENCHMARKS.md)). Record
+   `samples` and the drop counts that each converter prints. Expected sizes:
+
+   | Task file | Rows | Note |
+   | --- | --- | --- |
+   | `vstar.jsonl` | 191 | 115 + 76 |
+   | `hrbench_4k.jsonl`, `hrbench_8k.jsonl` | 800 each | images are written once per distinct image |
+   | `infovqa_val.jsonl` | about 2,801 (on 500 images) | the published validation size |
+
+   A different count is either a different release or a converter problem.
+   Find out which before evaluating.
+6. **Visual-CoT images.**
+   - Run `train-convert viscot` with every dataset you plan to use, once
+     without `--min-scale`.
+   - `no_image` must be 0, or the folders differ from the README
+     ([TRAINING_DATA.md](TRAINING_DATA.md), "Untested folders").
+   - The `scale_*` counts show how many images are larger than the image
+     budget; choose `--min-scale` from them.
+   - Then convert with `--exclude` (all four task files) and
+     `--near-duplicate`. Record `benchmark_image` and
+     `benchmark_near_duplicate`.
+7. **Gates** ([INFO_GAIN.md](INFO_GAIN.md) §4). Run `info-gain --clues` on
+   200 images and check the three gates before step-2 training.
+
 ## 1. Check the server once
 
 On the 4090 machine (vLLM installed; the model at `$QWEN4_PATH`):
@@ -151,3 +216,4 @@ Each step's `train_log.jsonl` line adds:
   price of identical pixels on both sides.
 - **Not yet run against a real server.** Run the probe before the first
   run.
+- **First run.** Follow section 0 in order.

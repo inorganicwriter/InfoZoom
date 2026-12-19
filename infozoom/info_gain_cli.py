@@ -112,6 +112,7 @@ def cmd_info_gain(args) -> int:
 
     adapter = ModelAdapter(model_key, model_path=args.model)
     adapter.ple_offload = bool(getattr(args, "ple_offload", False))
+    adapter.exact_indexer = bool(getattr(args, "exact_indexer", False))
     if args.max_memory_gpu:
         adapter.max_memory = visible_gpu_max_memory(args.max_memory_gpu)
     attention_ranker = None
@@ -205,6 +206,8 @@ def cmd_info_gain(args) -> int:
             "images_failed": failed,
             "images_total": len(samples),
             "entropy_candidates": entropy_answers,
+            "qsa_indexer": getattr(adapter, "qsa_indexer", "") or None,
+            "ple_offloaded_bytes": getattr(adapter, "ple_offloaded_bytes", 0),
         },
     )
     logger.info(
@@ -246,6 +249,8 @@ def add_parser(sub) -> None:
                    help="Adapter key; inferred from --model when omitted")
     p.add_argument("--ple-offload", action="store_true",
                    help="Qwen4: keep the PLE n-gram embedding tables in CPU memory")
+    p.add_argument("--exact-indexer", action="store_true",
+                   help="Qwen4: the original per-query sparse-attention indexer loop (default: vectorised)")
     p.add_argument("--output", required=True, help="Output directory (info_gain.jsonl, resumable)")
     p.add_argument("--ids", default=None, help="Manifest CSV with image_id, or one id per line")
     p.add_argument("--limit", type=int, default=None)

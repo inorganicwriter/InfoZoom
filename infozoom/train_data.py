@@ -32,7 +32,9 @@ import json
 import random
 from collections import Counter, defaultdict
 from pathlib import Path
-from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Set
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
+
+import numpy as np
 
 from infozoom.benchmarks import _path_for, write_task_jsonl
 
@@ -53,12 +55,43 @@ def _sha1(path: Path) -> str:
     return digest.hexdigest()
 
 
-class ImageExclusion:
-    """Byte-identical images of the evaluation task JSONL files."""
+def image_dhash(path: Path) -> Tuple[int, float]:
+    """64-bit difference hash of the image, and its aspect ratio.
 
-    def __init__(self, task_files: Sequence[str | Path] = ()) -> None:
+    The hash compares neighbouring pixels of a 9x8 grey thumbnail, so it
+    survives resizing and recompression (not crops).
+    """
+    from PIL import Image
+
+    with Image.open(path) as image:
+        width, height = image.size
+        image.draft("L", (64, 64))
+        pixels = np.asarray(image.convert("L").resize((9, 8), Image.BILINEAR), dtype=np.int16)
+    bits = (pixels[:, 1:] > pixels[:, :-1]).flatten()
+    return int(sum(1 << i for i, bit in enumerate(bits) if bit)), width / max(height, 1)
+
+
+def _popcount(values: np.ndarray) -> np.ndarray:
+    as_bytes = values.astype(">u8").view(np.uint8).reshape(-1, 8)
+    return np.unpackbits(as_bytes, axis=1).sum(axis=1)
+
+
+class ImageExclusion:
+    """Images of the evaluation task JSONL files.
+
+    Byte-identical copies always match.  With ``near_duplicate`` a resized or
+    recompressed copy also matches: difference hashes within
+    ``max_distance`` bits and aspect ratios within 2%.
+    """
+
+    def __init__(self, task_files: Sequence[str | Path] = (), *, near_duplicate: bool = False,
+                 max_distance: int = 4) -> None:
         self._by_size: Dict[int, List[Path]] = defaultdict(list)
         self._hashes: Dict[int, Set[str]] = {}
+        self.near_duplicate = bool(near_duplicate)
+        self.max_distance = int(max_distance)
+        self._dhash: Optional[np.ndarray] = None
+        self._aspect: Optional[np.ndarray] = None
         seen: Set[Path] = set()
         for task_file in task_files:
             root = Path(task_file).parent
@@ -74,14 +107,29 @@ class ImageExclusion:
                         seen.add(path.resolve())
                         self._by_size[path.stat().st_size].append(path)
         self.n_images = len(seen)
+        if self.near_duplicate and seen:
+            hashed = [image_dhash(p) for paths in self._by_size.values() for p in paths]
+            self._dhash = np.asarray([h for h, _ in hashed], dtype=np.uint64)
+            self._aspect = np.asarray([a for _, a in hashed], dtype=float)
+
+    def match(self, path: Path) -> Optional[str]:
+        """``"exact"``, ``"near"`` or ``None``."""
+        size = path.stat().st_size
+        if size in self._by_size:
+            if size not in self._hashes:
+                self._hashes[size] = {_sha1(p) for p in self._by_size[size]}
+            if _sha1(path) in self._hashes[size]:
+                return "exact"
+        if self._dhash is not None:
+            value, aspect = image_dhash(path)
+            distance = _popcount(self._dhash ^ np.uint64(value))
+            close = (distance <= self.max_distance) & (np.abs(self._aspect / aspect - 1.0) <= 0.02)
+            if close.any():
+                return "near"
+        return None
 
     def __contains__(self, path: Path) -> bool:
-        size = path.stat().st_size
-        if size not in self._by_size:
-            return False
-        if size not in self._hashes:
-            self._hashes[size] = {_sha1(p) for p in self._by_size[size]}
-        return _sha1(path) in self._hashes[size]
+        return self.match(path) is not None
 
 
 # ---------------------------------------------------------------------------
@@ -127,8 +175,16 @@ def viscot_rows(
     per_dataset: Optional[int] = None,
     exclude: Optional[ImageExclusion] = None,
     seed: int = 0,
+    min_scale: Optional[float] = None,
+    budget_pixels: int = 0,
 ) -> Iterator[Dict[str, Any]]:
-    """Task rows of Visual-CoT metadata files; ``counts`` records every drop."""
+    """Task rows of Visual-CoT metadata files; ``counts`` records every drop.
+
+    ``min_scale`` keeps images with at least that many times
+    ``budget_pixels`` (the model's image budget), where downscaling loses
+    detail and zooming can help.  Every row that reaches this check is also
+    counted by scale (``scale_<lo>-<hi>``), so the distribution is visible.
+    """
     image_dir = Path(image_dir)
     output = Path(output)
     wanted = {d.lower() for d in datasets} if datasets else None
@@ -162,6 +218,15 @@ def viscot_rows(
                 if max_box_area is not None and (not target or _union_area(target) > max_box_area):
                     counts["large_region"] += 1
                     continue
+                if budget_pixels > 0 and width > 0 and height > 0:
+                    scale = width * height / float(budget_pixels)
+                    counts[_scale_bin(scale)] += 1
+                    if min_scale is not None and scale < min_scale:
+                        counts["small_image"] += 1
+                        continue
+                elif min_scale is not None:
+                    counts["no_size"] += 1
+                    continue
                 folder = VISCOT_FOLDERS.get(dataset, dataset)
                 image = image_dir / folder / str(item["image"])
                 if not image.is_file():
@@ -183,11 +248,25 @@ def viscot_rows(
             rows = _cap_by_image(rows, per_dataset, seed, counts)
         for row in rows:
             image = row.pop("image")
-            if exclude is not None and image in exclude:
-                counts["benchmark_image"] += 1
+            matched = exclude.match(image) if exclude is not None else None
+            if matched:
+                counts["benchmark_image" if matched == "exact" else "benchmark_near_duplicate"] += 1
                 continue
             counts[f"kept_{row['source']}"] += 1
             yield {**row, "image_path": _path_for(image, output), "eval_only": False}
+
+
+SCALE_BINS = (1, 2, 4, 8, 16)
+
+
+def _scale_bin(scale: float) -> str:
+    """Count key of an image's pixels relative to the image budget."""
+    lo = 0
+    for hi in SCALE_BINS:
+        if scale < hi:
+            return f"scale_{lo}-{hi}"
+        lo = hi
+    return f"scale_{SCALE_BINS[-1]}+"
 
 
 def _cap_by_image(rows: List[Dict[str, Any]], cap: int, seed: int, counts: Counter) -> List[Dict[str, Any]]:
@@ -250,14 +329,19 @@ def cmd_train_convert(args) -> int:
     if args.dataset == "viscot":
         if not args.image_dir:
             raise SystemExit("viscot needs --image-dir (the extracted cot folder)")
-        exclude = ImageExclusion(args.exclude or [])
+        exclude = ImageExclusion(args.exclude or [], near_duplicate=args.near_duplicate,
+                                 max_distance=args.max_hash_distance)
         if args.exclude and not exclude.n_images:
             raise ValueError("--exclude: the task JSONL files name no existing images")
+        from infozoom.input_spec import image_budget_kwargs
+
+        budget = int(image_budget_kwargs(args.model_key).get("max_pixels", 0) or 0)
         rows = viscot_rows(
             viscot_files(args.root), args.image_dir, args.output, counts=counts,
             datasets=args.datasets, max_answer_words=max_words,
             max_box_area=args.max_box_area, per_dataset=args.per_dataset,
             exclude=exclude if args.exclude else None, seed=args.seed,
+            min_scale=args.min_scale, budget_pixels=budget,
         )
     else:
         if not args.image_dir:
@@ -289,5 +373,13 @@ def add_parser(sub) -> None:
                    help="viscot: about this many rows per dataset, drawn by whole images")
     p.add_argument("--exclude", nargs="+", default=None,
                    help="Benchmark task JSONL files; byte-identical images are dropped")
+    p.add_argument("--near-duplicate", action="store_true",
+                   help="With --exclude: also drop resized or recompressed copies (difference hash)")
+    p.add_argument("--max-hash-distance", type=int, default=4,
+                   help="Near duplicate: at most this many differing hash bits (of 64)")
+    p.add_argument("--min-scale", type=float, default=None,
+                   help="viscot: keep images with at least this many times the image budget's pixels")
+    p.add_argument("--model-key", default="qwen4",
+                   help="viscot: model whose image budget --min-scale and the scale counts use")
     p.add_argument("--seed", type=int, default=0)
     p.set_defaults(func=cmd_train_convert)

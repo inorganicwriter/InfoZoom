@@ -93,8 +93,17 @@ Qwen4-35B-A3B yet.
 - **PLE offloading, the QSA prior and attention boxes.** Tested on tiny
   checkpoints. The real checkpoint's PLE and indexer sizes are not known
   yet.
+- **Batched QSA indexer.** On by default; same masks and outputs as the
+  transformers loop on tiny checkpoints (`--exact-indexer` keeps the loop).
+  It is not yet timed on the real checkpoint (`scripts/bench_qsa_indexer.py`).
 
-Not implemented: a ZoomBench converter and a high-resolution training set.
+The self-report and attention analyses of Delta-SI are reported by the GLARE
+audit, which reads this project's `info_gain.jsonl`; this project uses the
+three gates ([docs/INFO_GAIN.md](docs/INFO_GAIN.md) §4).
+
+Not implemented: a ZoomBench converter (no public release to convert) and a
+separate high-resolution training set: high-resolution benchmarks are
+out-of-distribution tests ([docs/TRAINING_DATA.md](docs/TRAINING_DATA.md)).
 
 ## Tests
 

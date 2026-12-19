@@ -151,8 +151,12 @@ Delta-SI is a usable reward only if all three hold, per model:
    step 2. If it does not, the marginal definition is not removing repeated
    content.
 
-`self_report` and `attention` are findings in their own right
-(attribution faithfulness), not gates.
+`self_report`, `attention` and `attention_vs_random` are not gates and are
+not results of this project. They are attribution-faithfulness diagnostics:
+the GLARE audit reports them, together with the blurring interventions
+(necessity) on the same clue boxes, from this `info_gain.jsonl`
+(GLARE `scripts/analyze_crop_sufficiency.py`). Here they are a sanity check
+only. The InfoZoom paper uses the three gates.
 
 ## 5. Qwen4 architecture probe
 
@@ -189,8 +193,24 @@ facts about it:
   incomplete tail block. Sequences shorter than `indexer_budget +
   indexer_compress_ratio` keep every block, so attention is dense there.
   Longer ones give block-sparse attention maps with zero attention outside the
-  selected blocks. The indexer loops over queries in Python, so long prefills
-  are slow in transformers.
+  selected blocks. The transformers indexer loops over queries in Python, so
+  long prefills are slow. InfoZoom replaces its forward with a batched one
+  (`infozoom/qsa_fast.py`), which is on by default and records itself as
+  `qsa_indexer` in run manifests:
+  - it pools the key blocks once and scores all queries together;
+  - its key-block selection, and therefore the attention mask, is that of
+    the loop. Queries whose k-th and (k+1)-th block scores are within 1e-4
+    are re-scored exactly as the loop does, so batched rounding cannot
+    swap blocks;
+  - padded or non-causal masks and single-token decoding use the loop;
+  - it installs only when the indexer source hash matches the checked
+    transformers 5.16.1 source; otherwise the original runs (`qsa_indexer:
+    original`);
+  - `--exact-indexer` (all model commands, and `info-gain`) keeps the
+    original;
+  - on the tiny checkpoint a 2,000-token prefill took 7.3 s with the loop
+    and 0.17 s batched, with identical outputs.
+    `scripts/bench_qsa_indexer.py` times both on the real checkpoint.
 - **PLE.** `ple_layer_ids` (1-based, linear-attention layers only) adds hashed
   n-gram embedding lookups (`ngram_vocab_size_base` rows per part) with a
   short convolution. These lookup tables are frozen (never LoRA targets).

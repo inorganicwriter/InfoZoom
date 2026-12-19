@@ -194,6 +194,10 @@ class ModelAdapter:
     # there); see :func:`ple_offload_device_map`.
     ple_offload: bool = field(init=False, default=False)
     ple_offloaded_bytes: int = field(init=False, default=0)
+    # Qwen4: the original per-query QSA indexer loop instead of the
+    # vectorised forward of ``infozoom.qsa_fast`` (same masks).
+    exact_indexer: bool = field(init=False, default=False)
+    qsa_indexer: str = field(init=False, default="")
 
     def __post_init__(self) -> None:
         if self.key not in MODEL_SPECS:
@@ -332,6 +336,13 @@ class ModelAdapter:
         }
         if max_memory:
             kwargs["max_memory"] = max_memory
+        if self.key == "qwen4":
+            from infozoom import qsa_fast
+
+            if self.exact_indexer:
+                qsa_fast.uninstall()
+            fast = not self.exact_indexer and qsa_fast.install()
+            self.qsa_indexer = "vectorized" if fast else "original"
         tables: List[str] = []
         if self.ple_offload:
             if self.key != "qwen4":

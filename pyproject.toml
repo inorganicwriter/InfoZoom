@@ -1,0 +1,57 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "infozoom"
+version = "0.1.0"
+description = "InfoZoom: information-gain guided zoom-in post-training for multimodal LLMs"
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [{ name = "InfoZoom Authors" }]
+keywords = ["MLLM", "post-training", "GRPO", "information gain", "visual tokens"]
+dependencies = [
+    "numpy>=1.24.0,<3",
+    "Pillow>=10.0.0,<12",
+    "torch>=2.6,<3",
+    "torchvision>=0.21,<1",
+    "transformers>=5.14,<6",
+    "accelerate>=1.0,<2",
+    "peft>=0.13,<1",
+]
+
+[project.optional-dependencies]
+analysis = [
+    "scipy>=1.11,<2",
+    "statsmodels>=0.14,<1",
+]
+geo = [
+    "country-converter>=1.2,<2",
+]
+dev = [
+    "pytest>=7.4",
+    "ruff>=0.6",
+    "tokenizers>=0.20",
+]
+
+[project.scripts]
+infozoom = "infozoom.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["infozoom*"]
+exclude = ["tests*", "__pycache__*"]
+
+[tool.pytest.ini_options]
+minversion = "7.4"
+pythonpath = ["."]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+addopts = ["-ra", "--strict-markers", "--strict-config"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E9", "F63", "F7", "F82"]

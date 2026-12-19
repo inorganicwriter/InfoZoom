@@ -1,0 +1,208 @@
+# Zoom-in Post-training with a Delta-SI Reward
+
+Step 2 of the information-gain plan. A policy learns when and where to zoom
+before naming the country. The reward pays for correct answers and for crops
+that add information, and charges for the image tokens the crops use. Step 1
+([INFO_GAIN.md](INFO_GAIN.md)) must pass its gates first: the reward relies
+on Delta-SI meaning something.
+
+Everything runs through `python -m infozoom` on a local Hugging Face model
+with LoRA (`pip install -e .`). The target model is
+**Qwen4-35B-A3B** (`--model-key qwen4`). The code is model-agnostic, so other
+adapters work too.
+
+Qwen4-specific points (see [INFO_GAIN.md](INFO_GAIN.md) §5 and run the probe
+first):
+
+- **Trained layers.** LoRA trains the Gated DeltaNet (`linear_attn`) and
+  sparse-attention (`self_attn`) projections. The PLE n-gram lookups, the
+  sparse-attention indexer, the 3-D MoE expert tensors and the vision tower
+  stay frozen.
+- **Attention backend.** The sparse attention supports only `eager` and
+  `sdpa`. Training uses `sdpa`; white-box extraction uses `eager`.
+- **Memory.** About 70 GB of bf16 weights plus activations. Use
+  `--max-memory-gpu` to spread the model over all visible GPUs. Gradient
+  checkpointing is on.
+- **Use Qwen4's own step-1 rows.** The cold-start rows must come from Qwen4's
+  own `info-gain` run. "The photo alone is answered correctly" and "the top
+  crop fixes it" are facts about the model being trained.
+
+## 1. Episode protocol
+
+- **First turn.** The policy sees the full photo and the prompt
+  (`infozoom.protocol.AGENT_PROMPT`).
+- **Replies.** Each reply holds one action:
+  - `<zoom>[x1, y1, x2, y2]</zoom>`: fractions of the original photo, so
+    every crop is comparable with the Delta-SI crops;
+  - `<answer>country</answer>`.
+- **Zoom results.** A zoom returns the crop as a new user turn: the image
+  first, then the remaining budget. A crop is cut from the original-resolution
+  image (minimum side 0.1) and encoded with the model's usual image budget.
+- **Budget.** At most `--max-zooms` zooms (default 3), so an episode has at
+  most `max_zooms + 1` turns.
+- **Bad replies.**
+  - An invalid reply costs a turn and gets a correction message.
+  - A zoom after the budget is spent counts as invalid.
+  - No answer by the last turn is a truncation, scored as wrong.
+- **Placeholder tokens.** Image and video placeholder tokens are suppressed
+  during generation and masked out of the training log-probabilities. A
+  generated placeholder would break the replayed forward pass.
+
+## 2. Reward
+
+```
+R = 1[correct]
+  + lambda_info * sum_k clip(dSI(c_k | c_<k), 0, tau)
+  - lambda_cost * (image tokens of the crops / image tokens of the photo)
+  - invalid_penalty * (invalid replies + truncation)
+```
+
+- **Accuracy term.** The answer counts as correct only when it names
+  exactly the gold country (aliases such as "USA" resolve). A substring match
+  would pay for listing several countries ("France or Belgium") or for a
+  longer name ("South Sudan" for Sudan).
+- **Delta-SI term.** It is the step-1 quantity, computed from the gold
+  country and the fixed info-gain question. It is a training-only,
+  privileged signal.
+- **Frozen scorer.** The scorer is the base model with LoRA disabled, so the
+  policy cannot raise the term by changing its own likelihoods.
+- **Marginal gains.** Each zoom is scored given the crops before it. A second
+  look at content already shown earns nothing but still costs tokens.
+- **Cost from real token counts.** The cost uses the scorer's image token
+  counts, so a small crop that the processor encodes with fewer tokens costs
+  less.
+- **Ablation.** `--no-info-reward` keeps only accuracy, cost and the invalid
+  penalty. This is the "conventional GRPO zoom" configuration.
+
+## 3. Algorithm
+
+- **Groups.** Each step takes `--images-per-step` images and samples
+  `--group-size` episodes per image. Advantages are the reward minus the
+  group mean, divided by the group std (`--advantage-scale none` for
+  Dr. GRPO). Groups with equal rewards carry no signal and are skipped.
+- **Per-turn training samples.** Each assistant turn is one training sample.
+  Its context is rebuilt from the stored messages and crops of that turn with
+  the same chat template, so templates that rewrite history (reasoning
+  blocks) cannot shift the context. All tokens of an episode share its
+  advantage.
+- **Loss.** The clipped surrogate with an asymmetric clip
+  (`--clip-low 0.2 --clip-high 0.28`) plus an optional k3 KL penalty to the
+  frozen base (`--beta`). It is averaged over all generated tokens of the
+  step. With one update per batch of on-policy rollouts the ratio is 1. The
+  clip matters once old log-probabilities come from another engine (vLLM
+  rollouts) or from several epochs.
+- **What trains.** LoRA on the language model's attention projections only.
+  - Trained: full and sparse attention `q/k/v/o_proj`, and linear-attention
+    `in_proj_qkv`, `in_proj_z`, `out_proj`.
+  - Frozen: the vision tower, sparse-attention indexers, PLE lookups and MoE
+    expert tensors.
+  - Override with `--lora-targets` (a regex over module names).
+- **Sampling.** Rollouts sample from the policy's own distribution, with
+  only `--temperature` and `--top-p` applied. The checkpoint's
+  generation_config (Qwen ships `top_k=20`, some checkpoints a repetition
+  penalty) is not applied, because the loss treats the tokens as samples of
+  the policy. The behavioral audit keeps the checkpoint defaults.
+- **Memory and attention.** Gradient checkpointing is on by default. Use
+  `--max-memory-gpu` to spread a large model over GPUs. Attention defaults to
+  `sdpa`.
+
+## 4. Data and splits
+
+Training needs only an image and its gold country. The guards below keep the
+evaluation clean:
+
+- **Held-out guard.** `split`, `build-sft`, `sft` and `grpo` refuse any image
+  of the im2gps3k held-out set (`--holdout-gt`, default `path.im2gps3k`)
+  unless `--allow-holdout` is passed for a deliberate ablation. A missing
+  held-out file is an error, not an empty set.
+- **Cluster split.** `split` assigns whole 0.5° geographic cells to train or
+  validation and reports exact, cluster and 5 km overlap.
+- **Train ids for SFT.** `build-sft` uses only `--train-ids`, so no
+  validation image reaches the cold start.
+- **Evidence for SFT.** `build-sft` needs info-gain rows made with
+  `--generate`. It refuses rows without the base and top-crop answers.
+
+IMAGEO and GLDv2 are also used as evaluation sets elsewhere. Training on a
+split of them changes their role for that model, so report it.
+
+## 5. Commands
+
+```bash
+# 0. Split (example: IMAGEO)
+python -m infozoom split --gt data/imageo/ground_truth.csv \
+  --image-dir data/imageo/images --manifest data/imageo/sample_manifest.csv \
+  --output-dir data/experiments/zoom/imageo_split
+
+# 1. Cold start from step-1 rows ("glance -> zoom -> answer")
+python -m infozoom build-sft --gt data/imageo/ground_truth.csv \
+  --image-dir data/imageo/images --manifest data/imageo/sample_manifest.csv \
+  --info-gain data/experiments/imageo/info_gain/qwen4/info_gain.jsonl \
+  --train-ids data/experiments/zoom/imageo_split/train_ids.csv \
+  --output data/experiments/zoom/sft_rows.jsonl \
+  --export-dir data/experiments/zoom/sft_export      # optional: messages+images for ms-swift / LLaMA-Factory
+
+python -m infozoom sft --gt ... --image-dir ... --manifest ... \
+  --model "$QWEN4_PATH" --model-key qwen4 --max-memory-gpu 40GiB \
+  --data data/experiments/zoom/sft_rows.jsonl --output data/experiments/zoom/sft --epochs 1
+
+# 2. GRPO
+python -m infozoom grpo --gt ... --image-dir ... --manifest ... \
+  --model "$QWEN4_PATH" --model-key qwen4 --max-memory-gpu 40GiB \
+  --train-ids data/experiments/zoom/imageo_split/train_ids.csv \
+  --init-lora data/experiments/zoom/sft/final \
+  --output data/experiments/zoom/grpo --steps 200 --group-size 8
+
+# 3. Evaluate (base model: omit --lora)
+python -m infozoom eval --gt ... --image-dir ... --manifest ... \
+  --model "$QWEN4_PATH" --model-key qwen4 --max-memory-gpu 40GiB \
+  --ids data/experiments/zoom/imageo_split/val_ids.csv \
+  --lora data/experiments/zoom/grpo/final --score-gains --output data/experiments/zoom/eval_grpo
+```
+
+The cold-start rules (`infozoom.sft_data.plan_actions`), with gain
+threshold 0.05:
+
+- **Direct answer.** The photo alone is answered correctly and the best crop
+  gains less than the threshold.
+- **Zoom, then answer.** Zoom on the greedy crops whose marginal gain reaches
+  the threshold, then give the gold answer. This needs evidence that zooming
+  helps: the top crop was answered correctly, or the photo already was.
+- **Skip.** Images with no informative crop and a wrong answer are skipped,
+  so the cold start does not teach guessing.
+
+## 6. Outputs
+
+| File | Content |
+| --- | --- |
+| `train_log.jsonl` | Per step: mean reward, accuracy, zoom rate, mean zooms, effective zoom rate (share of zooms with positive marginal gain), mean gain and cost, invalid rate, flat groups, loss, KL, gradient norm |
+| `rollouts.jsonl` | Every episode: turns, actions, boxes, answer, reward breakdown |
+| `checkpoint-N/`, `final/` | LoRA adapters |
+| `eval/summary.json` | Accuracy, zoom rate, effective zoom rate, cost, invalid rate, generated and prompt tokens (with an applied gate, its pass included; `zoom_*_tokens_mean` without it), latency, gate |
+| `run_manifest.json` | Arguments, model fingerprint, configs |
+
+The four comparison configurations of the plan map onto these commands:
+
+| Configuration | How to run it |
+| --- | --- |
+| Uniform full encoding | `eval` on the base model with `--max-zooms 0` |
+| Front-end compression only | `router-eval`, step 3 ([ROUTER_DISTILL.md](ROUTER_DISTILL.md)) |
+| Conventional GRPO zoom | `grpo --no-info-reward` |
+| Full method | SFT, `grpo --merge-mode router`, router distillation, `eval --gate-entropy` ([ROUTER_DISTILL.md](ROUTER_DISTILL.md)) |
+
+## 7. Status and limits
+
+- **Validation so far.** Unit tests use scripted and toy policies; a GRPO run
+  on the toy policy learns to zoom only when Delta-SI pays for it. The full
+  pipeline (rollout, SFT, GRPO update with KL, frozen Delta-SI scorer) also ran
+  on random tiny Qwen3-VL and Qwen4 (`qwen4_exp`) checkpoints. The Qwen4 run
+  exercised the sparse-attention path, the PLE layer and the LoRA target set.
+  Nothing has been trained on the real Qwen4-35B-A3B.
+- **Throughput.**
+  - Rollouts use HF `generate`, one episode at a time.
+  - In the transformers `qwen4_exp` code the sparse-attention indexer loops
+    over queries in Python ([INFO_GAIN.md](INFO_GAIN.md) §5). Qwen4 rollouts
+    in transformers are therefore slow.
+  - At scale, rollouts should move to vLLM. The loss already accepts external
+    old log-probabilities.
+- **Single process.** No data parallelism. A large model is split over the
+  visible GPUs with `device_map="auto"`.

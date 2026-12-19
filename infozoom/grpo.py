@@ -66,8 +66,15 @@ def grpo_token_loss(
     clip_high: float = 0.28,
     ref_logp: Any = None,
     beta: float = 0.0,
+    behavior_logp: Any = None,
+    tis_cap: float = 2.0,
 ) -> Dict[str, Any]:
-    """Per-token clipped surrogate (+ k3 KL); returns tensors and stats."""
+    """Per-token clipped surrogate (+ k3 KL); returns tensors and stats.
+
+    ``behavior_logp`` are the sampled tokens' log-probs under the engine that
+    sampled them (vLLM).  The surrogate is then weighted per token by the
+    truncated importance ratio ``min(exp(old_logp - behavior_logp), tis_cap)``.
+    """
     import torch
 
     ratio = torch.exp(logp - old_logp)
@@ -75,13 +82,18 @@ def grpo_token_loss(
     unclipped = ratio * adv
     clipped = torch.clamp(ratio, 1.0 - clip_low, 1.0 + clip_high) * adv
     loss = -torch.minimum(unclipped, clipped)
+    tis = None
+    if behavior_logp is not None:
+        behavior = torch.as_tensor(behavior_logp, dtype=old_logp.dtype, device=old_logp.device)
+        tis = torch.exp(old_logp.detach() - behavior).clamp(max=float(tis_cap))
+        loss = loss * tis
     kl = None
     if ref_logp is not None and beta > 0:
         delta = ref_logp - logp
         kl = torch.exp(delta) - delta - 1.0
         loss = loss + beta * kl
     clipped_mask = (unclipped != clipped).float()
-    return {"loss": loss, "kl": kl, "clip_fraction": clipped_mask.mean()}
+    return {"loss": loss, "kl": kl, "clip_fraction": clipped_mask.mean(), "tis": tis}
 
 
 # ---------------------------------------------------------------------------
@@ -106,6 +118,12 @@ class GRPOConfig:
     save_every: int = 25
     crop_min_side: float = 0.1
     seed: int = 0
+    # Episodes run concurrently (needs a thread-safe rollout policy: vLLM).
+    rollout_workers: int = 1
+    # Truncated importance weight cap for engine mismatch (vLLM rollouts).
+    tis_cap: float = 2.0
+    # Push the LoRA to the rollout server every this many steps.
+    sync_every: int = 1
     # Draw each image's source with these weights (``data.sample_source``);
     # ``None`` draws uniformly over images.
     source_weights: Optional[Dict[str, float]] = None
@@ -143,8 +161,17 @@ class GRPOTrainer:
         output_dir: str | Path,
         scorer_factory: Optional[Callable[[Any], ContextScorer]] = None,
         optimizer: Any = None,
+        rollout_policy: Any = None,
+        lora_sync: Any = None,
     ) -> None:
+        """``rollout_policy`` samples the episodes instead of ``policy``
+        (e.g. ``vllm_rollout.VLLMRolloutPolicy``); ``lora_sync`` pushes the
+        trained LoRA to it every ``config.sync_every`` steps."""
+        if config.rollout_workers > 1 and not getattr(rollout_policy or policy, "thread_safe", False):
+            raise ValueError("rollout_workers > 1 needs a thread-safe rollout policy (vLLM)")
         self.policy = policy
+        self.rollout_policy = rollout_policy
+        self.lora_sync = lora_sync
         self.samples = list(samples)
         self.config = config
         self.reward = reward
@@ -204,21 +231,34 @@ class GRPOTrainer:
         sampling = SamplingConfig(cfg.max_new_tokens, cfg.temperature, cfg.top_p)
         if hasattr(self.policy, "eval_mode"):
             self.policy.eval_mode()
+        sampler = self.rollout_policy or self.policy
+        images = [_load_image(sample.image_path) for sample in batch]
+        jobs = [(g, k) for g in range(len(batch)) for k in range(cfg.group_size)]
+
+        def run(job: Any) -> Trajectory:
+            g, _ = job
+            traj = rollout(
+                sampler, images[g], as_task(batch[g]), image_id=batch[g].image_id,
+                max_zooms=cfg.max_zooms, sampling=sampling, crop_min_side=cfg.crop_min_side,
+            )
+            traj.group = g
+            return traj
+
+        if cfg.rollout_workers > 1:
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(max_workers=cfg.rollout_workers) as pool:
+                trajs = list(pool.map(run, jobs))
+        else:
+            trajs = [run(job) for job in jobs]
         groups = []
-        for group_index, sample in enumerate(batch):
-            image = _load_image(sample.image_path)
+        for g, sample in enumerate(batch):
+            # Rewards on the trainer's model, one image at a time.
             scorer = self.scorer_factory(sample) if self.scorer_factory else None
-            trajectories = []
-            for _ in range(cfg.group_size):
-                traj = rollout(
-                    self.policy, image, as_task(sample), image_id=sample.image_id,
-                    max_zooms=cfg.max_zooms, sampling=sampling,
-                    crop_min_side=cfg.crop_min_side,
-                )
-                traj.group = group_index
-                episode_reward(traj, image, scorer, self.reward)
-                trajectories.append(traj)
-            groups.append({"sample": sample, "image": image, "trajectories": trajectories})
+            trajectories = [t for t, (j, _) in zip(trajs, jobs) if j == g]
+            for traj in trajectories:
+                episode_reward(traj, images[g], scorer, self.reward)
+            groups.append({"sample": sample, "image": images[g], "trajectories": trajectories})
         return groups
 
     def update(self, groups: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
@@ -245,11 +285,17 @@ class GRPOTrainer:
             self.policy.train_mode()
         self.optimizer.zero_grad(set_to_none=True)
         loss_sum = kl_sum = clip_sum = 0.0
+        tis_sum = gap_sum = 0.0
+        tis_tokens = prompt_mismatch = 0
         for image, traj, adv in work:
             for index, turn in enumerate(traj.turns):
                 if not turn.generated_ids:
                     continue
                 inputs = _turn_inputs(self.policy, traj, index, image)
+                if turn.behavior_logprobs is not None:
+                    replayed = int(getattr(inputs.get("input_ids"), "shape", [0])[-1])
+                    if turn.prompt_tokens and replayed != turn.prompt_tokens:
+                        prompt_mismatch += 1
                 logp = self.policy.logprobs(inputs, turn.generated_ids, grad=True)
                 ref = None
                 if cfg.beta > 0:
@@ -263,7 +309,13 @@ class GRPOTrainer:
                     logp, logp.detach(), adv,
                     clip_low=cfg.clip_low, clip_high=cfg.clip_high,
                     ref_logp=ref, beta=cfg.beta,
+                    behavior_logp=turn.behavior_logprobs, tis_cap=cfg.tis_cap,
                 )
+                if out["tis"] is not None:
+                    tis_sum += float(out["tis"].sum())
+                    gap_sum += float((logp.detach() - out["tis"].new_tensor(turn.behavior_logprobs))
+                                     .abs().sum())
+                    tis_tokens += len(turn.generated_ids)
                 loss = out["loss"].sum() / total_tokens
                 loss.backward()
                 loss_sum += float(loss.detach())
@@ -280,6 +332,14 @@ class GRPOTrainer:
             "clip_fraction": clip_sum / total_tokens,
             "grad_norm": float(grad_norm),
         })
+        if tis_tokens:
+            # Trainer vs sampler: mean importance weight, mean |log-prob gap|,
+            # and turns whose replayed prompt length differs from the server's.
+            stats.update({"tis_mean": tis_sum / tis_tokens, "rollout_logp_gap": gap_sum / tis_tokens,
+                          "prompt_mismatch": prompt_mismatch})
+            if prompt_mismatch:
+                logger.warning("%d replayed turns differ in prompt length from the rollout server",
+                               prompt_mismatch)
         return stats
 
     def step_metrics(self, groups: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
@@ -317,6 +377,8 @@ class GRPOTrainer:
         history = []
         for step in range(1, self.config.steps + 1):
             started = time.time()
+            if self.lora_sync is not None and (step - 1) % max(self.config.sync_every, 1) == 0:
+                self.lora_sync.push(self.policy, step)
             groups = self.collect(self._next_batch())
             metrics = {"step": step, **self.step_metrics(groups), **self.update(groups)}
             metrics["seconds"] = round(time.time() - started, 2)
@@ -452,8 +514,13 @@ def evaluate(
     record_gate: bool = False,
     gate_thresholds: Sequence[float] = (0.05, 0.1, 0.2, 0.3, 0.5, 0.75, 1.0, 1.5, 2.0),
     target_coverage: float = 0.5,
+    runner: Optional[Callable[..., Trajectory]] = None,
 ) -> Dict[str, Any]:
     """Greedy episodes: accuracy, zoom use and cost (and gains with a scorer).
+
+    ``runner`` replaces the policy's own episode (``baselines``: scripted
+    random or searched zooms, then the model's answer); its extra scoring
+    passes count in the token totals.
 
     ``prompt_tokens_mean`` sums the language-model input length of every
     turn (after visual token merging, if any) and ``generated_tokens_mean``
@@ -473,9 +540,21 @@ def evaluate(
     """
     reward = reward or RewardConfig()
     sampling = SamplingConfig(max_new_tokens=max_new_tokens, temperature=0.0)
+    if runner is not None and (gate_threshold is not None or record_gate):
+        raise ValueError("the uncertainty gate is not combined with a baseline runner")
     if hasattr(policy, "eval_mode"):
         policy.eval_mode()
     from infozoom.benchmarks import benchmark_metrics, box_coverage
+
+    def zoom_prompt(t: Trajectory) -> int:
+        return sum(turn.prompt_tokens for turn in t.turns) + int(t.extra_prompt_tokens)
+
+    def zoom_generated(t: Trajectory) -> int:
+        return t.n_generated_tokens + int(t.extra_generated_tokens)
+
+    def gate_cost(t: Trajectory, key: str) -> int:
+        applied = t.gate is not None and gate_threshold is not None
+        return int(t.gate.get(key) or 0) if applied else 0
 
     trajs: List[Trajectory] = []
     records: List[Dict[str, Any]] = []
@@ -484,9 +563,13 @@ def evaluate(
         for sample in samples:
             image = _load_image(sample.image_path)
             started = time.perf_counter()
-            traj = rollout(policy, image, as_task(sample), image_id=sample.image_id,
-                           max_zooms=max_zooms, sampling=sampling,
-                           gate_threshold=gate_threshold, record_gate=record_gate)
+            if runner is not None:
+                traj = runner(policy, image, as_task(sample), image_id=sample.image_id,
+                              max_zooms=max_zooms, sampling=sampling)
+            else:
+                traj = rollout(policy, image, as_task(sample), image_id=sample.image_id,
+                               max_zooms=max_zooms, sampling=sampling,
+                               gate_threshold=gate_threshold, record_gate=record_gate)
             traj.latency_s = time.perf_counter() - started
             if traj.gate and gate_threshold is None:
                 # Recorded only: the method being measured has no gate.
@@ -500,6 +583,10 @@ def evaluate(
                 "group": getattr(sample, "group", None),
                 "score": traj.score if traj.answer is not None else 0.0,
                 "correct": traj.correct,
+                # Episode cost, an applied gate pass included (as in the summary).
+                "prompt_tokens": zoom_prompt(traj) + gate_cost(traj, "prompt_tokens"),
+                "generated_tokens": zoom_generated(traj) + gate_cost(traj, "generated_tokens"),
+                "gate_applied": gate_threshold is not None,
             }
             targets = getattr(sample, "target_boxes", None)
             if targets:
@@ -514,19 +601,12 @@ def evaluate(
             handle.close()
     gains = [g for t in trajs for g in t.reward.get("gains", [])]
     n = max(len(trajs), 1)
-    def zoom_prompt(t: Trajectory) -> int:
-        return sum(turn.prompt_tokens for turn in t.turns)
-
-    def gate_cost(t: Trajectory, key: str) -> int:
-        applied = t.gate is not None and gate_threshold is not None
-        return int(t.gate.get(key) or 0) if applied else 0
-
     gated = [t for t in trajs if t.gate]
     gate_summary = None
     if gated:
         gate_records = [
             {"gate": t.gate, "correct": t.correct,
-             "prompt_tokens": zoom_prompt(t), "generated_tokens": t.n_generated_tokens}
+             "prompt_tokens": zoom_prompt(t), "generated_tokens": zoom_generated(t)}
             for t in gated
         ]
         gate_summary = {
@@ -555,12 +635,12 @@ def evaluate(
         "cost_mean": sum(t.reward["cost"] for t in trajs) / n,
         "invalid_rate": sum(t.reward["invalid"] > 0 for t in trajs) / n,
         "generated_tokens_mean": (
-            sum(t.n_generated_tokens + gate_cost(t, "generated_tokens") for t in trajs) / n
+            sum(zoom_generated(t) + gate_cost(t, "generated_tokens") for t in trajs) / n
         ),
         "prompt_tokens_mean": (
             sum(zoom_prompt(t) + gate_cost(t, "prompt_tokens") for t in trajs) / n
         ),
-        "zoom_generated_tokens_mean": sum(t.n_generated_tokens for t in trajs) / n,
+        "zoom_generated_tokens_mean": sum(zoom_generated(t) for t in trajs) / n,
         "zoom_prompt_tokens_mean": sum(zoom_prompt(t) for t in trajs) / n,
         "latency_mean_s": (
             sum(t.latency_s or 0.0 for t in trajs) / n

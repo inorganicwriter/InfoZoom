@@ -89,9 +89,10 @@ R = 1[correct]
 - **Loss.** The clipped surrogate with an asymmetric clip
   (`--clip-low 0.2 --clip-high 0.28`) plus an optional k3 KL penalty to the
   frozen base (`--beta`). It is averaged over all generated tokens of the
-  step. With one update per batch of on-policy rollouts the ratio is 1. The
-  clip matters once old log-probabilities come from another engine (vLLM
-  rollouts) or from several epochs.
+  step. With one update per batch of on-policy rollouts the ratio is 1. With
+  vLLM rollouts (`--rollout-engine vllm`, [SERVER.md](SERVER.md)) each token
+  is also weighted by the truncated importance ratio
+  `min(pi_train / pi_vllm, --tis-cap)`.
 - **What trains.** LoRA on the language model's attention projections only.
   - Trained: full and sparse attention `q/k/v/o_proj`, and linear-attention
     `in_proj_qkv`, `in_proj_z`, `out_proj`.
@@ -179,13 +180,15 @@ threshold 0.05:
 
 | File | Content |
 | --- | --- |
-| `train_log.jsonl` | Per step: sources drawn, mean reward, accuracy, mean accuracy reward (`score_mean`; ANLS for open answers), zoom rate, mean zooms, effective zoom rate (share of zooms with positive marginal gain), mean gain and cost, invalid rate, flat groups, loss, KL, gradient norm |
+| `train_log.jsonl` | Per step: sources drawn, mean reward, accuracy, mean accuracy reward (`score_mean`; ANLS for open answers), zoom rate, mean zooms, effective zoom rate (share of zooms with positive marginal gain), mean gain and cost, invalid rate, flat groups, loss, KL, gradient norm; with `--rollout-engine vllm` also `tis_mean`, `rollout_logp_gap`, `prompt_mismatch` ([SERVER.md](SERVER.md)) |
 | `rollouts.jsonl` | Every episode: source, turns, actions, boxes, answer, reward breakdown |
 | `checkpoint-N/`, `final/` | LoRA adapters |
+| `eval/episodes.jsonl` | Every episode, with its source, score and token cost (`prompt_tokens`, `generated_tokens`; an applied gate pass included) |
 | `eval/summary.json` | Accuracy, zoom rate, effective zoom rate, cost, invalid rate, generated and prompt tokens (with an applied gate, its pass included; `zoom_*_tokens_mean` without it), latency, gate |
 | `run_manifest.json` | Arguments, model fingerprint, configs |
 
-The four comparison configurations of the plan map onto these commands:
+The four comparison configurations of the plan map onto these commands
+(the same-base baselines are in [BASELINES.md](BASELINES.md)):
 
 | Configuration | How to run it |
 | --- | --- |
@@ -193,6 +196,30 @@ The four comparison configurations of the plan map onto these commands:
 | Front-end compression only | `router-eval`, step 3 ([ROUTER_DISTILL.md](ROUTER_DISTILL.md)) |
 | Conventional GRPO zoom | `grpo --no-info-reward` |
 | Full method | SFT, `grpo --merge-mode router`, router distillation, `eval --gate-entropy` ([ROUTER_DISTILL.md](ROUTER_DISTILL.md)) |
+
+`pareto` puts these runs on one token-accuracy plane, per benchmark:
+
+```bash
+python -m infozoom pareto --output data/experiments/zoom/pareto \
+  --run full=data/experiments/zoom/eval_base0 merge=data/experiments/zoom/router_eval \
+        grpo=data/experiments/zoom/eval_grpo_acc ours=data/experiments/zoom/eval_ours
+```
+
+- **Points.** Each `eval` directory gives one point. A run made with
+  `--gate-record` also gives one point per gate threshold (`ours@gate<=t`):
+  the gate answer where the gate passes, else the zoom episode, with the
+  gate pass paid on every image. Each `router-eval` directory gives one
+  point per encoding (`merge/router@0.5`, ...).
+- **Axes.** The x-axis is the mean input tokens per image over all turns
+  (`--tokens total` adds generated tokens; `router-eval` has no generated
+  count). The y-axis is the mean `score` (ANLS for open answers, HR-Bench
+  cycle-averaged), or `correct` with `--metric correct`.
+- **Intervals and front.** Intervals are 95% bootstrap intervals over
+  images. `on_front` marks the points no other point beats on both axes.
+- **Comparability.** Points of one benchmark must cover the same images;
+  `same_images` and a printed warning show when they do not.
+- **Output.** `pareto.json` and `pareto.csv`. No plot is drawn; the CSV is
+  meant for the paper's own figure.
 
 ## 7. Status and limits
 
@@ -203,11 +230,14 @@ The four comparison configurations of the plan map onto these commands:
   exercised the sparse-attention path, the PLE layer and the LoRA target set.
   Nothing has been trained on the real Qwen4-35B-A3B.
 - **Throughput.**
-  - Rollouts use HF `generate`, one episode at a time.
+  - By default rollouts use HF `generate`, one episode at a time.
   - In the transformers `qwen4_exp` code the sparse-attention indexer loops
     over queries in Python ([INFO_GAIN.md](INFO_GAIN.md) §5). Qwen4 rollouts
     in transformers are therefore slow.
-  - At scale, rollouts should move to vLLM. The loss already accepts external
-    old log-probabilities.
-- **Single process.** No data parallelism. A large model is split over the
+  - `--rollout-engine vllm` samples all episodes of a step concurrently on a
+    vLLM server and hot-loads the LoRA ([SERVER.md](SERVER.md)). It is tested
+    against a fake server only, and it cannot be combined with
+    `--merge-mode`.
+- **Single trainer process.** No data parallelism: one bf16 copy of
+  Qwen4-35B-A3B needs all four 48 GB GPUs. The model is split over the
   visible GPUs with `device_map="auto"`.

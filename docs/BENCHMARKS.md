@@ -77,9 +77,9 @@ python -m infozoom bench-convert infovqa --root data/infovqa/infographicsVQA_val
 ### HR-Bench 4K / 8K
 
 - **Source:** Hugging Face `DreamMr/HR-Bench`, the VLMEvalKit TSV files. They are 1.9 GB and 4.6 GB.
-- **Size:** 800 rows each: FSP and FCP questions in several cycles, each cycle with the options in a different order.
+- **Size:** 800 rows each: single-instance (`category` `single`) and cross-instance (`cross`) questions in several cycles (`cycle_category`), each cycle with the options in a different order. Fields are quoted; `csv` reads them as is.
 - **Accuracy:** the mean over cycles of the per-cycle accuracy (`group`), as in the official evaluation.
-- **Images:** decoded once per distinct image. A short `image` value refers to another row's image, and all cycles of one image share `cluster_id`.
+- **Images:** decoded once per distinct image. The released TSV embeds the image again in every cycle, so images are deduplicated by content (SHA-1); a short `image` value (a reference to another row, as in other VLMEvalKit TSVs) is also resolved. All cycles of one image share `cluster_id`. Checked on the first rows of the real `hr_bench_4k.tsv`: 4032x4032 JPEGs, one file per question.
 - **Naming:** `source` is `hrbench_4k` or `hrbench_8k`, taken from the file name; `--source` overrides it.
 
 ### InfographicVQA
@@ -106,9 +106,37 @@ Together these two show whether zooms land on the evidence, beyond answer accura
 
 **`router-eval`** adds `score`, `source`, `category` and `group` to each encoding row, and a `benchmarks` block to each configuration.
 
+## LLM judge fallback
+
+The rule judge reads a letter, a letter with its own option text, or the
+option text alone. VLMEvalKit also asks an LLM to map free-form replies to an
+option. `judge` does the same after evaluation, so the numbers can be
+reported both ways:
+
+```bash
+python -m infozoom judge --rows runs/eval_ours --samples data/benchmarks/vstar.jsonl \
+  --output runs/eval_ours_judged --api-base http://localhost:8000/v1 --model <judge-model>
+```
+
+- **What is sent.** Only multiple-choice rows whose answer the rules cannot
+  map to a letter. A letter the rules already read is never overridden.
+- **Rows without an answer.** Invalid or truncated episodes stay wrong:
+  following the protocol is part of the method.
+- **Judge output.** The judge returns one option letter, or `Z` when the
+  reply matches no option or several.
+- **Output directory.** The rows are copied into `--output` with `score` and
+  `correct` re-judged, and `rule_score` and `rule_correct` kept. So `pareto`
+  can read either directory.
+- **Summary.** `judge_summary.json` gives counts (sent, cached, changed,
+  unreadable) and the benchmark metrics under both judges.
+- **Endpoint.** Any OpenAI-compatible endpoint works, for example a local
+  `vllm serve`. The key is read from the variable named by `--api-key-env`.
+  Answers are cached in `judge_cache.jsonl`.
+- **Not in training.** Training rewards never use the judge.
+
 ## Not covered
 
 - **ZoomBench:** has no converter yet.
 - **Training sets:** see [TRAINING_DATA.md](TRAINING_DATA.md). `train-convert viscot --exclude` drops training images that are byte-identical to the benchmark images.
 - **Other VLMEvalKit multiple-choice TSVs:** they use the same layout as HR-Bench, but they are untested. Use `bench-convert hrbench --source <name>`.
-- **Judges:** there is no LLM-judge fallback. Replies that fit no rule are wrong, which is stricter than VLMEvalKit's matching with an LLM judge.
+- **Open answers:** the judge covers multiple choice only. Open answers keep exact match and ANLS, the standard InfographicVQA metric.

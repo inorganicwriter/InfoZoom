@@ -14,6 +14,32 @@ runs:
 * the plain (text) position row is ``0..L'-1``, so the causal mask is built on
   the shortened sequence.
 
+Windows are ranked by one of four scores (``mode``):
+
+* ``router``: the distilled information-density router (the method);
+* ``random``: random scores (control);
+* ``fastv``: FastV-style (Chen et al., 2024) prompt-aware attention.  The
+  full sequence runs up to the ``fastv_layer``-th decoder layer, which must
+  be a full-attention layer, with eager attention; a photo token's score is
+  the attention it receives from the tokens after the photo (the question),
+  averaged over heads.  FastV prunes inside the language model after that
+  layer; here the ranking decides which windows stay at full detail before
+  it, so all variants share one merged forward.
+* ``qsa``: Qwen4's own sparse-attention prior.  The QSA indexer of a
+  sparse-attention layer (``qsa_layer``; default: the first) scores blocks
+  of ``indexer_compress_ratio`` keys for every query and attends only to the
+  top-scoring blocks.  A photo token's prior is the indexer score of its
+  block, normalised per query and averaged over the question tokens.  The
+  ranking pass stops at that layer, before the indexer's per-query loop.
+  With ``mode="router"`` and ``prior_weight > 0`` the router's logit is
+  shifted by ``prior_weight * log(n * prior)``: the learned density is
+  combined with where the model's sparse attention would read.
+* ``visionzip``: VisionZip-style (Yang et al., 2025) dominant tokens.  A
+  token's score is the attention it receives in the last vision-encoder
+  layer, averaged over heads and queries of the photo (Qwen's encoder has no
+  [CLS] token).  VisionZip merges the remaining tokens by key similarity;
+  here they are merged by window, like every other mode.
+
 The weights are untouched: with ``keep_ratio = 1`` the logits equal those of
 the unmodified forward pass.  Generation runs a KV-cached decode loop on the
 shortened sequence.
@@ -27,6 +53,7 @@ layers, other position handling) would be skipped silently.
 from __future__ import annotations
 
 import contextlib
+import math
 import zlib
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterator, List, Optional, Sequence
@@ -35,7 +62,7 @@ import numpy as np
 
 from infozoom.router import MergePlan, TokenRouter, plan_merge
 
-MODES = ("router", "random")
+MODES = ("router", "random", "fastv", "visionzip", "qsa")
 
 # Model keys / HF model types on which the merged forward equals the native
 # one at keep_ratio 1 (tests/test_router.py).
@@ -79,6 +106,9 @@ class VisualCompressor:
         window: int = 2,
         mode: str = "router",
         seed: int = 0,
+        fastv_layer: Optional[int] = None,
+        qsa_layer: Optional[int] = None,
+        prior_weight: float = 0.0,
     ) -> None:
         if mode not in MODES:
             raise ValueError(f"mode must be one of {MODES}")
@@ -93,12 +123,19 @@ class VisualCompressor:
         self.window = int(window)
         self.mode = mode
         self.seed = int(seed)
+        self.fastv_layer = fastv_layer
+        self.qsa_layer = qsa_layer
+        self.prior_weight = float(prior_weight)
+        if self.prior_weight and mode != "router":
+            raise ValueError("prior_weight applies to mode 'router'")
         self.active = True
         self.last_stats: Dict[str, Any] = {}
 
     def config(self) -> Dict[str, Any]:
         return {"keep_ratio": self.keep_ratio, "window": self.window, "mode": self.mode,
-                "seed": self.seed, "router": None if self.router is None else self.router.config}
+                "seed": self.seed, "fastv_layer": self.fastv_layer,
+                "qsa_layer": self.qsa_layer, "prior_weight": self.prior_weight,
+                "router": None if self.router is None else self.router.config}
 
     @contextlib.contextmanager
     def disabled(self) -> Iterator[None]:
@@ -169,11 +206,11 @@ class VisualCompressor:
         return plan_merge(scores, rows, cols, keep_ratio=self.keep_ratio, window=self.window)
 
     # -- forward -------------------------------------------------------------
-    def prepare(self, inputs: Dict[str, Any]) -> Prepared:
-        """Embed, scatter image features and merge the photo's tokens."""
+    def _embed(self, inputs: Dict[str, Any]) -> tuple:
+        """Embeddings with image features scattered in, and 3-D positions."""
         import torch
 
-        base, core = self._parts()
+        _, core = self._parts()
         ids = inputs["input_ids"]
         if ids.shape[0] != 1:
             raise ValueError("visual token merging supports batch size 1")
@@ -183,7 +220,12 @@ class VisualCompressor:
         positions = torch.nonzero(is_image, as_tuple=False).flatten()
         grids = self.grids(inputs)
         counts = [r * c for r, c in grids]
-        feats = self.image_features(inputs).to(embeds.device, embeds.dtype)
+        if self.mode == "visionzip":
+            with self._capture_vision_attention():
+                feats = self.image_features(inputs)
+            feats = feats.to(embeds.device, embeds.dtype)
+        else:
+            feats = self.image_features(inputs).to(embeds.device, embeds.dtype)
         if int(positions.numel()) != sum(counts) or int(feats.shape[0]) != sum(counts):
             raise ValueError(
                 f"{positions.numel()} image placeholders, {feats.shape[0]} features, grids {grids}"
@@ -199,10 +241,40 @@ class VisualCompressor:
             raise NotImplementedError("model did not return 3-D position ids")
         if pos.shape[0] == 4:
             pos = pos[1:]
+        return ids, embeds, pos, positions, grids, counts, feats
 
+    def attention_map(self, inputs: Dict[str, Any]) -> tuple:
+        """The photo's sparse-attention prior on the full encoding: ``(prior, rows, cols)``.
+
+        ``prior`` has one value per merged token, row-major, summing to 1.
+        """
+        ids, embeds, pos, positions, grids, counts, _ = self._embed(inputs)
+        rows, cols = grids[0]
+        return self.qsa_prior(embeds, pos, ids, positions[: counts[0]]), rows, cols
+
+    def prepare(self, inputs: Dict[str, Any]) -> Prepared:
+        """Embed, scatter image features and merge the photo's tokens."""
+        import torch
+
+        ids, embeds, pos, positions, grids, counts, feats = self._embed(inputs)
         rows, cols = grids[0]
         photo_positions = positions[: counts[0]]
-        plan = self.plan(feats[: counts[0]].detach(), rows, cols)
+        if self.mode == "fastv":
+            scores = self._fastv_scores(embeds, pos, ids, photo_positions)
+            plan = plan_merge(scores, rows, cols, keep_ratio=self.keep_ratio, window=self.window)
+        elif self.mode == "visionzip":
+            plan = plan_merge(self._vision_scores, rows, cols, keep_ratio=self.keep_ratio, window=self.window)
+        elif self.mode == "qsa":
+            scores = self.qsa_prior(embeds, pos, ids, photo_positions)
+            plan = plan_merge(scores, rows, cols, keep_ratio=self.keep_ratio, window=self.window)
+        elif self.mode == "router" and self.prior_weight > 0:
+            density = np.clip(self._scores(feats[: counts[0]].detach(), rows, cols), 1e-6, 1 - 1e-6)
+            prior = self.qsa_prior(embeds, pos, ids, photo_positions)
+            scores = (np.log(density) - np.log1p(-density)
+                      + self.prior_weight * np.log(np.maximum(prior * prior.size, 1e-12)))
+            plan = plan_merge(scores, rows, cols, keep_ratio=self.keep_ratio, window=self.window)
+        else:
+            plan = self.plan(feats[: counts[0]].detach(), rows, cols)
         keep = torch.ones(ids.shape[-1], dtype=torch.bool, device=ids.device)
         for group in plan.groups:
             if len(group) == 1:
@@ -227,6 +299,155 @@ class VisualCompressor:
             next_position=int(pos.max().item()) + 1,
             stats=stats,
         )
+
+    # -- attention-based rankings (baselines) ---------------------------------
+    def fastv_layer_index(self) -> int:
+        """The decoder layer FastV reads: ``fastv_layer``, else the first
+        full-attention layer after the first two layers (FastV's K = 2)."""
+        _, core = self._parts()
+        types = list(getattr(core.language_model.config, "layer_types", None) or [])
+        full = [i for i, t in enumerate(types) if t != "linear_attention"]
+        if not full:
+            raise NotImplementedError("the language model has no full-attention layer")
+        if self.fastv_layer is not None:
+            if self.fastv_layer not in full:
+                raise ValueError(f"fastv_layer {self.fastv_layer} is not a full-attention layer {full}")
+            return int(self.fastv_layer)
+        later = [i for i in full if i >= 2]
+        return later[0] if later else full[0]
+
+    def _fastv_scores(self, embeds: Any, pos: Any, ids: Any, photo_positions: Any) -> np.ndarray:
+        import torch
+
+        _, core = self._parts()
+        layer = core.language_model.layers[self.fastv_layer_index()].self_attn
+        captured: Dict[str, Any] = {}
+
+        class _Stop(Exception):
+            pass
+
+        def hook(module, args, output):
+            captured["weights"] = output[1]
+            raise _Stop
+
+        config = core.language_model.config
+        previous = config._attn_implementation
+        handle = layer.register_forward_hook(hook)
+        try:
+            config._attn_implementation = "eager"
+            with torch.no_grad():
+                try:
+                    self._run(embeds.detach(), pos, ids, start=0)
+                except _Stop:
+                    pass
+        finally:
+            handle.remove()
+            config._attn_implementation = previous
+        weights = captured.get("weights")
+        if weights is None:
+            raise RuntimeError("FastV ranking: the attention layer returned no weights")
+        last_photo = int(photo_positions[-1].item())
+        queries = weights[0, :, last_photo + 1:, :]
+        if queries.shape[1] == 0:
+            queries = weights[0]
+        received = queries[:, :, photo_positions].float().mean(dim=(0, 1))
+        return received.detach().cpu().numpy()
+
+    def qsa_layer_index(self) -> int:
+        """The sparse-attention layer whose indexer gives the prior."""
+        _, core = self._parts()
+        types = list(getattr(core.language_model.config, "layer_types", None) or [])
+        sparse = [i for i, t in enumerate(types) if t == "qwen_sparse_attention"]
+        if not sparse:
+            raise NotImplementedError("the language model has no sparse-attention (QSA) layer")
+        if self.qsa_layer is None:
+            return sparse[0]
+        if self.qsa_layer not in sparse:
+            raise ValueError(f"qsa_layer {self.qsa_layer} is not a sparse-attention layer {sparse}")
+        return int(self.qsa_layer)
+
+    def qsa_prior(self, embeds: Any, pos: Any, ids: Any, photo_positions: Any) -> np.ndarray:
+        """Normalised indexer scores of the photo's tokens (sums to 1)."""
+        import torch
+
+        _, core = self._parts()
+        indexer = core.language_model.layers[self.qsa_layer_index()].self_attn.indexer
+        captured: Dict[str, Any] = {}
+
+        class _Stop(Exception):
+            pass
+
+        def pre_hook(module, args):
+            captured["hidden"], captured["rope"] = args[0], args[1]
+            raise _Stop
+
+        handle = indexer.register_forward_pre_hook(pre_hook)
+        try:
+            with torch.no_grad():
+                try:
+                    self._run(embeds.detach(), pos, ids, start=0)
+                except _Stop:
+                    pass
+        finally:
+            handle.remove()
+        if "hidden" not in captured:
+            raise RuntimeError("QSA prior: the indexer did not run")
+        with torch.no_grad():
+            scores = qsa_block_scores(indexer, captured["hidden"], captured["rope"])
+        ratio = int(indexer.compress_ratio)
+        last_photo = int(photo_positions[-1].item())
+        n_blocks = scores.shape[1]
+        # Question queries whose complete blocks cover the whole photo.
+        queries = [p for p in range(last_photo + 1, scores.shape[0]) if ((p + 1) // ratio) * ratio > last_photo]
+        if not queries:
+            queries = [scores.shape[0] - 1]
+        rows = scores[queries].clamp_min(0)
+        rows = rows / rows.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+        block_prior = rows.mean(dim=0)
+        blocks = (photo_positions // ratio).clamp_max(n_blocks - 1)
+        prior = block_prior[blocks].float().cpu().numpy()
+        return prior / max(float(prior.sum()), 1e-12)
+
+    @contextlib.contextmanager
+    def _capture_vision_attention(self) -> Iterator[None]:
+        """Score the photo's tokens by attention received in the last vision layer."""
+        import sys
+
+        import torch
+
+        _, core = self._parts()
+        visual = core.visual
+        attn = visual.blocks[-1].attn
+        merge_unit = int(getattr(visual, "spatial_merge_unit", 4))
+        rotary = sys.modules[type(attn).__module__].apply_rotary_pos_emb_vision
+        state: Dict[str, Any] = {}
+
+        def pre_hook(module, args, kwargs):
+            hidden = args[0] if args else kwargs["hidden_states"]
+            cu = kwargs["cu_seqlens"]
+            cos, sin = kwargs["position_embeddings"]
+            start, end = int(cu[0]), int(cu[1])
+            n = hidden.shape[0]
+            with torch.no_grad():
+                qkv = module.qkv(hidden).reshape(n, 3, module.num_heads, -1).permute(1, 0, 2, 3)
+                q, k, _ = qkv.unbind(0)
+                q, k = rotary(q, k, cos, sin)
+                q, k = q[start:end].float(), k[start:end].float()
+                received = torch.zeros(end - start, device=q.device)
+                for lo in range(0, end - start, 1024):
+                    logits = torch.einsum("qhd,khd->hqk", q[lo:lo + 1024], k) * module.scaling
+                    received += logits.softmax(dim=-1).sum(dim=(0, 1))
+                received /= float((end - start) * module.num_heads)
+            state["scores"] = received.view(-1, merge_unit).mean(dim=1).cpu().numpy()
+
+        handle = attn.register_forward_pre_hook(pre_hook, with_kwargs=True)
+        try:
+            yield
+        finally:
+            handle.remove()
+        if "scores" not in state:
+            raise RuntimeError("VisionZip ranking: the last vision block did not run")
+        self._vision_scores = state["scores"]
 
     def _run(self, embeds: Any, pos3: Any, ple: Any, *, start: int, cache: Any = None,
              use_cache: bool = False) -> Any:
@@ -307,6 +528,44 @@ class VisualCompressor:
                 position += 1
         return out
 
+
+
+def qsa_block_scores(indexer: Any, hidden: Any, rope: Any) -> Any:
+    """Every query's score for every key block, as Qwen4's QSA indexer computes it.
+
+    ``(seq, n_blocks)``; blocks a query cannot fully see are ``-inf``.
+    Vectorises the indexer's per-query loop for one unpadded sequence
+    (batch size 1): blocks are consecutive positions, as the causal mask
+    makes them.  The indexer then attends to each query's top
+    ``indexer_budget / compress_ratio`` blocks.
+    """
+    import sys
+
+    import torch
+
+    rotary = sys.modules[type(indexer).__module__].apply_rotary_pos_emb
+    if hidden.shape[0] != 1:
+        raise ValueError("qsa_block_scores supports batch size 1")
+    if int(indexer.index_kv_heads) != 1:
+        raise NotImplementedError("the QSA indexer has more than one key head")
+    seq = int(hidden.shape[1])
+    dim = int(indexer.index_head_dim)
+    cos, sin = rope
+    qk = indexer.index_qk_proj(hidden)
+    q, k = torch.split(qk, [indexer.index_n_heads * dim, dim], dim=-1)
+    q = indexer.q_layernorm(q.reshape(1, seq, -1, dim))
+    q = rotary(q, cos=cos[:, -seq:, :], sin=sin[:, -seq:, :], unsqueeze_dim=2)[0]
+    ratio = int(indexer.compress_ratio)
+    n_blocks = seq // ratio
+    keys = k.reshape(seq, dim)[: n_blocks * ratio].view(n_blocks, ratio, dim)
+    pooled = indexer.k_layernorm(keys.float().mean(dim=1).to(keys.dtype))
+    starts = torch.arange(n_blocks, device=hidden.device) * ratio
+    pooled = rotary(pooled.unsqueeze(1), cos=cos[0].index_select(0, starts),
+                    sin=sin[0].index_select(0, starts)).squeeze(1)
+    scores = torch.einsum("shd,bd->sbh", q.float(), pooled.float()).relu().sum(dim=-1) / math.sqrt(dim)
+    complete = (torch.arange(seq, device=hidden.device) + 1) // ratio
+    visible = torch.arange(n_blocks, device=hidden.device).view(1, -1) < complete.view(-1, 1)
+    return scores.masked_fill(~visible, float("-inf"))
 
 def _sample(logits: Any, temperature: float, top_p: float, generator: Any = None) -> int:
     import torch

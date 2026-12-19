@@ -304,7 +304,7 @@ def encoding_configs(modes: Sequence[str], keep_ratios: Sequence[float]) -> List
     if "full" in modes:
         configs.append(EncodingConfig("full", "full", 1.0))
     for ratio in keep_ratios:
-        for mode in ("router", "random", "lowres"):
+        for mode in ("router", "random", "fastv", "visionzip", "qsa", "lowres"):
             if mode in modes:
                 configs.append(EncodingConfig(f"{mode}@{ratio:g}", mode, float(ratio)))
     return configs
@@ -334,6 +334,9 @@ def encoding_eval(
     prompt: str = INFO_GAIN_PROMPT,
     max_new_tokens: int = 16,
     output_path: Optional[str | Path] = None,
+    fastv_layer: Optional[int] = None,
+    qsa_layer: Optional[int] = None,
+    prior_weight: float = 0.0,
 ) -> Dict[str, Any]:
     """Gold log-likelihood, accuracy and tokens per encoding configuration.
 
@@ -354,12 +357,14 @@ def encoding_eval(
             for config in configs:
                 adapter.visual_compressor = None
                 inputs = full_inputs
-                if config.mode in ("router", "random"):
+                if config.mode in ("router", "random", "fastv", "visionzip", "qsa"):
                     if config.mode == "router" and router is None:
                         continue
                     adapter.visual_compressor = VisualCompressor(
                         adapter, router=router, keep_ratio=config.keep_ratio,
-                        window=window, mode=config.mode,
+                        window=window, mode=config.mode, fastv_layer=fastv_layer,
+                        qsa_layer=qsa_layer,
+                        prior_weight=prior_weight if config.mode == "router" else 0.0,
                     )
                 elif config.mode == "lowres":
                     small, _ = downscale_to_tokens(adapter, image, sample_prompt,

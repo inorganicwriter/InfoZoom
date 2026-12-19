@@ -190,6 +190,10 @@ class ModelAdapter:
     last_prompt_tokens: int = field(init=False, default=0)
     _model_path_raw: str = field(init=False, default="")
     image_token_budget_source: str = field(init=False, default="not_applied")
+    # Qwen4: keep the PLE n-gram embedding tables in CPU memory (lookups run
+    # there); see :func:`ple_offload_device_map`.
+    ple_offload: bool = field(init=False, default=False)
+    ple_offloaded_bytes: int = field(init=False, default=0)
 
     def __post_init__(self) -> None:
         if self.key not in MODEL_SPECS:
@@ -328,7 +332,19 @@ class ModelAdapter:
         }
         if max_memory:
             kwargs["max_memory"] = max_memory
+        tables: List[str] = []
+        if self.ple_offload:
+            if self.key != "qwen4":
+                raise ValueError("--ple-offload applies to Qwen4 (qwen4_exp) only")
+            kwargs["device_map"], tables = ple_offload_device_map(
+                loader, self.load_target, dtype=dtype_value, max_memory=max_memory,
+                trust_remote_code=bool(self.spec["trust_remote_code"]),
+            )
         self.model = loader.from_pretrained(self.load_target, **kwargs)
+        if tables:
+            self.ple_offloaded_bytes = keep_on_cpu(self.model, tables)
+            logger.info("PLE tables kept in CPU memory: %d modules, %.1f GB",
+                        len(tables), self.ple_offloaded_bytes / 1e9)
         self.model.eval()
         if self.key == "internvl":
             self.model.img_context_token_id = self.tokenizer.convert_tokens_to_ids(
@@ -988,3 +1004,72 @@ class ModelAdapter:
                 return_dict=True,
                 use_cache=False,
             )
+
+
+# ---------------------------------------------------------------------------
+# PLE offloading (Qwen4)
+# ---------------------------------------------------------------------------
+
+PLE_TABLE_SUFFIX = "ple_embedding.ngram_embedding"
+
+
+def ple_offload_device_map(
+    loader: Any, target: str, *, dtype: Any, max_memory: Optional[Dict[Any, str]] = None,
+    trust_remote_code: bool = False,
+) -> tuple[Dict[str, Any], List[str]]:
+    """A GPU device map with Qwen4's PLE n-gram embedding tables on the CPU.
+
+    The tables are hashed n-gram lookups: few rows are read per token, so a
+    lookup in CPU memory is cheap, while the tables themselves can be as
+    large as the rest of the model.  The other modules are placed over the
+    GPUs as ``device_map="auto"`` would, without counting the tables.
+    """
+    import torch
+    from accelerate import infer_auto_device_map, init_empty_weights
+    from transformers import AutoConfig
+
+    config = AutoConfig.from_pretrained(target, trust_remote_code=trust_remote_code)
+    with init_empty_weights():
+        meta = loader.from_config(config, trust_remote_code=trust_remote_code)
+    tables = [name for name, _ in meta.named_modules() if name.endswith(PLE_TABLE_SUFFIX)]
+    if not tables:
+        raise ValueError("--ple-offload: the model has no PLE n-gram embedding tables")
+    for name in tables:
+        parent, _, child = name.rpartition(".")
+        with init_empty_weights():
+            setattr(meta.get_submodule(parent), child, torch.nn.Embedding(1, 1))
+    device_map = dict(infer_auto_device_map(
+        meta, max_memory=max_memory, dtype=dtype,
+        no_split_module_classes=list(getattr(meta, "_no_split_modules", None) or []),
+    ))
+    if any(v in ("cpu", "disk") for v in device_map.values()):
+        raise ValueError("--ple-offload: the model does not fit on the GPUs even without the PLE tables")
+    device_map.update({name: "cpu" for name in tables})
+    return device_map, tables
+
+
+def keep_on_cpu(model: Any, names: Sequence[str]) -> int:
+    """Make CPU-mapped modules run on the CPU instead of being copied to a GPU
+    at every forward (accelerate's offload); returns their size in bytes.
+
+    Qwen4's n-gram embedding moves its ids to the table's device and the
+    result back, so the table can stay in CPU memory.
+    """
+    import torch
+    from accelerate.hooks import AlignDevicesHook, SequentialHook, remove_hook_from_module
+
+    total = 0
+    for name in names:
+        module = model.get_submodule(name)
+        hook = getattr(module, "_hf_hook", None)
+        hooks = hook.hooks if isinstance(hook, SequentialHook) else [hook]
+        weight = None
+        for item in hooks:
+            if isinstance(item, AlignDevicesHook) and item.offload and item.weights_map is not None:
+                weight = item.weights_map["weight"]
+        if weight is None:
+            weight = module.weight
+        remove_hook_from_module(module)
+        module.weight = torch.nn.Parameter(weight.detach().to("cpu"), requires_grad=False)
+        total += module.weight.numel() * module.weight.element_size()
+    return total

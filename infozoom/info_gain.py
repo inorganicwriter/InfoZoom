@@ -46,7 +46,7 @@ Box = Tuple[float, float, float, float]
 
 # Sources whose crops may be chosen by the greedy marginal steps.  Random
 # boxes are a null distribution only.
-SELECTABLE_SOURCES = ("clue", "grid")
+SELECTABLE_SOURCES = ("clue", "grid", "attention")
 
 
 # ---------------------------------------------------------------------------
@@ -100,6 +100,25 @@ def grid_boxes(n: int) -> List[Box]:
         for row in range(n)
         for col in range(n)
     ]
+
+
+def attention_boxes(prior: Sequence[float], rows: int, cols: int,
+                    sides: Sequence[float] = (1 / 3, 1 / 2)) -> List[Box]:
+    """White-box candidates: for each side fraction, the window of the
+    token grid with the most attention mass (``prior``, row-major)."""
+    grid = np.asarray(prior, dtype=float).reshape(int(rows), int(cols))
+    integral = np.pad(grid.cumsum(0).cumsum(1), ((1, 0), (1, 0)))
+    boxes: List[Box] = []
+    for side in sides:
+        h = min(max(int(round(float(side) * rows)), 1), rows)
+        w = min(max(int(round(float(side) * cols)), 1), cols)
+        sums = integral[h:, w:] - integral[:-h, w:] - integral[h:, :-w] + integral[:-h, :-w]
+        r, c = np.unravel_index(int(np.argmax(sums)), sums.shape)
+        box = (c / cols, r / rows, (c + w) / cols, (r + h) / rows)
+        box = tuple(round(float(v), 4) for v in box)
+        if box not in boxes:
+            boxes.append(box)
+    return boxes
 
 
 def random_matched_boxes(box: Box, n: int, rng: np.random.Generator) -> List[Box]:
@@ -159,11 +178,14 @@ def build_candidates(
     min_side: float = 0.15,
     full_image_threshold: float = 0.9,
     seed: int = 0,
+    attention: Sequence[Box] = (),
 ) -> List[CropCandidate]:
-    """Clue, grid and size-matched random candidates for one image.
+    """Clue, grid, attention and size-matched random candidates for one image.
 
     Clue boxes covering at least ``full_image_threshold`` of the image are
-    skipped: a crop of the whole image adds no new pixels.
+    skipped: a crop of the whole image adds no new pixels.  ``attention``
+    boxes (:func:`attention_boxes`) are white-box candidates from the
+    model's own sparse attention; each also gets size-matched random boxes.
     """
     rng = np.random.default_rng(seed)
     candidates: List[CropCandidate] = []
@@ -190,6 +212,14 @@ def build_candidates(
         candidates.append(CropCandidate(
             candidate_id=f"grid{index}", source="grid", box=box,
         ))
+    for index, raw in enumerate(attention):
+        box = expand_box(raw, pad=0.0, min_side=min_side)
+        cid = f"attn{index + 1}"
+        candidates.append(CropCandidate(candidate_id=cid, source="attention", box=box, raw_box=raw))
+        for k, rbox in enumerate(random_matched_boxes(box, random_per_clue, rng)):
+            candidates.append(CropCandidate(
+                candidate_id=f"{cid}_rand{k + 1}", source="random", box=rbox, matched_to=cid,
+            ))
     return candidates
 
 

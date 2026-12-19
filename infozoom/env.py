@@ -38,6 +38,9 @@ class Turn:
     text: str
     action: Dict[str, Any]
     prompt_tokens: int = 0
+    # Log-probs of ``generated_ids`` under the sampling engine, when it is
+    # not the trainer's model (vLLM rollouts); not serialised.
+    behavior_logprobs: Optional[List[float]] = None
 
 
 @dataclass
@@ -50,6 +53,9 @@ class Trajectory:
     answer: Optional[str] = None
     correct: bool = False
     score: float = 0.0                   # accuracy reward: 0/1, ANLS for open answers
+    # Model passes outside the turns (a test-time search), paid by the episode.
+    extra_prompt_tokens: int = 0
+    extra_generated_tokens: int = 0
     n_invalid: int = 0
     truncated: bool = False
     reward: Dict[str, Any] = field(default_factory=dict)
@@ -89,6 +95,8 @@ class Trajectory:
             "reward": self.reward,
             "gate": self.gate,
             "latency_s": self.latency_s,
+            "extra_prompt_tokens": self.extra_prompt_tokens,
+            "extra_generated_tokens": self.extra_generated_tokens,
         }
 
 
@@ -156,6 +164,7 @@ def rollout(
         zooms_left = int(max_zooms) - traj.n_zooms
         if action.kind == "zoom" and zooms_left <= 0:
             action = protocol.Action("invalid", reason="zoom budget spent")
+        behavior = getattr(policy, "last_logprobs", None)
         input_ids = inputs.get("input_ids")
         # The language-model input length (after any visual token merging).
         prompt_tokens = int(getattr(policy, "last_prompt_tokens", 0) or 0)
@@ -168,6 +177,7 @@ def rollout(
             text=text,
             action=action.to_dict(),
             prompt_tokens=prompt_tokens,
+            behavior_logprobs=None if behavior is None else list(behavior),
         ))
         messages.append(protocol.text_message("assistant", text))
         if action.kind == "answer":

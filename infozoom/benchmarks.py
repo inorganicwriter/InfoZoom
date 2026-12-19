@@ -11,7 +11,9 @@ Every converter writes a task JSONL that ``data.load_task_samples`` reads
 * ``hrbench``: HR-Bench 4K / 8K (``DreamMr/HR-Bench``), the VLMEvalKit TSV
   with base64 images.  Every question appears in several cycles with the
   options in a different order; accuracy is averaged over cycles, as in the
-  official evaluation.  Images are written once per distinct image.
+  official evaluation.  The released files embed the image again in every
+  cycle; images are written once per distinct content (SHA-1), and the
+  cycles of one image share a ``cluster_id``.
 * ``infovqa``: InfographicVQA, the official question JSON (``data`` rows
   with ``questionId``, ``question``, ``image_local_name``, ``answers``);
   rows without answers (the test split) are skipped.
@@ -25,6 +27,7 @@ from __future__ import annotations
 import base64
 import binascii
 import csv
+import hashlib
 import json
 import os
 import re
@@ -157,7 +160,8 @@ def hrbench_rows(
     image_dir = Path(image_dir)
     image_dir.mkdir(parents=True, exist_ok=True)
     output = Path(output)
-    files: Dict[str, Path] = {}
+    files: Dict[str, Tuple[Path, str]] = {}      # row index -> (image file, image key)
+    by_content: Dict[str, Tuple[Path, str]] = {}  # SHA-1 of the bytes -> (image file, image key)
     pending: List[Tuple[Dict[str, Any], str]] = []
     with Path(tsv).open(encoding="utf-8", newline="") as handle:
         reader = csv.DictReader(handle, delimiter="\t")
@@ -184,15 +188,18 @@ def hrbench_rows(
                 data = base64.b64decode(value, validate=False)
             except (binascii.Error, ValueError) as exc:
                 raise ValueError(f"{tsv}: index {index}: image is not base64 ({exc})") from None
-            path = image_dir / f"{source}_{index}{_image_suffix(data)}"
-            if not path.exists() or path.stat().st_size != len(data):
-                path.write_bytes(data)
-            files[index] = path
-            yield _with_image(row, path, index, output, source)
+            digest = hashlib.sha1(data).hexdigest()
+            if digest not in by_content:
+                path = image_dir / f"{source}_{index}{_image_suffix(data)}"
+                if not path.exists() or path.stat().st_size != len(data):
+                    path.write_bytes(data)
+                by_content[digest] = (path, index)
+            files[index] = by_content[digest]
+            yield _with_image(row, *files[index], output, source)
     for row, ref in pending:
         if ref not in files:
             raise ValueError(f"{tsv}: {row['image_id']} refers to image {ref!r}, which has no data")
-        yield _with_image(row, files[ref], ref, output, source)
+        yield _with_image(row, *files[ref], output, source)
 
 
 def _with_image(row: Dict[str, Any], path: Path, image_index: str, output: Path, source: str) -> Dict[str, Any]:

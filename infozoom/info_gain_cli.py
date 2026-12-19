@@ -18,7 +18,7 @@ import zlib
 from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 from infozoom.adapter import ModelAdapter, resolve_model_key
 from infozoom.data import load_samples, load_task_samples, read_ids
@@ -111,8 +111,16 @@ def cmd_info_gain(args) -> int:
         entropy_answers = [c for c, _ in counts.most_common(int(args.entropy_candidates))]
 
     adapter = ModelAdapter(model_key, model_path=args.model)
+    adapter.ple_offload = bool(getattr(args, "ple_offload", False))
     if args.max_memory_gpu:
         adapter.max_memory = visible_gpu_max_memory(args.max_memory_gpu)
+    attention_ranker = None
+    if getattr(args, "attention_boxes", False):
+        from infozoom.compress import VisualCompressor, check_supported
+
+        check_supported(model_key)
+        attention_ranker = VisualCompressor(adapter, mode="qsa", keep_ratio=1.0,
+                                            qsa_layer=getattr(args, "qsa_layer", None))
     output_dir = Path(args.output)
     output_dir.mkdir(parents=True, exist_ok=True)
     results_path = output_dir / RESULTS_FILE
@@ -126,17 +134,23 @@ def cmd_info_gain(args) -> int:
                 continue
             clues = clue_map.get(sample.image_id, [])
             seed = _image_seed(args.seed, sample.image_id)
-            candidates = build_candidates(
-                clues,
-                grid=args.grid,
-                random_per_clue=args.random_per_clue,
-                pad=args.pad,
-                min_side=args.min_side,
-                seed=seed,
-            )
             try:
                 with Image.open(sample.image_path) as source:
                     image = source.convert("RGB")
+                attention = ()
+                if attention_ranker is not None:
+                    attention = _attention_boxes(adapter, attention_ranker, image,
+                                                 as_task(sample).scorer_prompt(prompt),
+                                                 getattr(args, "attention_sides", (1 / 3, 1 / 2)))
+                candidates = build_candidates(
+                    clues,
+                    grid=args.grid,
+                    random_per_clue=args.random_per_clue,
+                    pad=args.pad,
+                    min_side=args.min_side,
+                    seed=seed,
+                    attention=attention,
+                )
                 result = analyze_image(
                     adapter, image, as_task(sample), candidates,
                     image_id=sample.image_id,
@@ -159,6 +173,7 @@ def cmd_info_gain(args) -> int:
                 "cluster_id": sample.cluster_id,
                 "image_size": list(image.size),
                 "n_clues": len(clues),
+                "attention_boxes": [list(b) for b in attention],
             })
             handle.write(json.dumps(row, ensure_ascii=False) + "\n")
             handle.flush()
@@ -199,6 +214,19 @@ def cmd_info_gain(args) -> int:
     return 0 if (done + skipped) and invalid == 0 and failed == 0 else 1
 
 
+def _attention_boxes(adapter: Any, ranker: Any, image: Any, prompt: str, sides: Sequence[float]) -> List[Any]:
+    """Attention boxes of one photo from the full-encoding sparse-attention prior."""
+    import torch
+
+    from infozoom.info_gain import attention_boxes
+
+    adapter.load_model()
+    inputs = adapter._to_device(dict(adapter.build_inputs([image], prompt)), torch)
+    with torch.no_grad():
+        prior, rows, cols = ranker.attention_map(inputs)
+    return attention_boxes(prior, rows, cols, sides)
+
+
 def add_parser(sub) -> None:
     from infozoom.adapter import MODEL_SPECS
 
@@ -216,6 +244,8 @@ def add_parser(sub) -> None:
     p.add_argument("--model", required=True, help="Local model path")
     p.add_argument("--model-key", default=None, choices=sorted(MODEL_SPECS),
                    help="Adapter key; inferred from --model when omitted")
+    p.add_argument("--ple-offload", action="store_true",
+                   help="Qwen4: keep the PLE n-gram embedding tables in CPU memory")
     p.add_argument("--output", required=True, help="Output directory (info_gain.jsonl, resumable)")
     p.add_argument("--ids", default=None, help="Manifest CSV with image_id, or one id per line")
     p.add_argument("--limit", type=int, default=None)
@@ -225,6 +255,13 @@ def add_parser(sub) -> None:
     p.add_argument("--random-per-clue", type=int, default=2, help="Size-matched random boxes per clue box")
     p.add_argument("--pad", type=float, default=0.1, help="Relative padding of clue boxes")
     p.add_argument("--min-side", type=float, default=0.15, help="Minimum crop side (fraction of image)")
+    p.add_argument("--attention-boxes", action="store_true",
+                   help="Qwen4: add white-box candidates where the model's sparse attention "
+                        "(QSA indexer) reads the photo for the question")
+    p.add_argument("--attention-sides", type=float, nargs="+", default=[1 / 3, 1 / 2],
+                   help="Side fractions of the attention boxes")
+    p.add_argument("--qsa-layer", type=int, default=None,
+                   help="Sparse-attention layer of the attention boxes (default: the first)")
     p.add_argument("--steps", type=int, default=1, help="Greedy steps; >1 adds marginal gains")
     p.add_argument("--generate", action="store_true",
                    help="Also generate answers for base/top/bottom/self-reported/random crops")

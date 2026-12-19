@@ -47,6 +47,26 @@ generation gives the same tokens. Generation runs a KV-cached decode loop on
 the merged sequence. Each of its tokens equals the argmax of the uncached
 merged forward (unit test).
 
+**Sparse-attention prior (`qsa`, `--prior-weight`).** Qwen4's QSA indexer
+already scores, for every query, blocks of `indexer_compress_ratio` keys,
+and attention reads only the top blocks. A photo token's prior is:
+
+1. the indexer score of its block, at one sparse-attention layer
+   (`--qsa-layer`; default: the first);
+2. normalised per query;
+3. averaged over the question tokens.
+
+The pass stops at that layer, before the indexer's slow per-query loop. Its
+vectorised scores pick exactly the blocks the indexer itself selects, for
+every query (unit test on a tiny checkpoint).
+
+- **`--merge-mode qsa`** ranks windows by the prior alone (training-free).
+- **`--merge-mode router --prior-weight w`** ranks by
+  `logit(router density) + w * log(n * prior)`. The learned density is
+  combined with where the model's own sparse attention reads; `n * prior`
+  is 1 for a uniform prior.
+- **`router-eval --prior-weight w`** applies it to the `router` configurations.
+
 **Where it applies.** The compressor sits on the adapter
 (`adapter.visual_compressor`), so every forward uses the merged sequence:
 policy generation, policy and reference log-probabilities in GRPO, and
@@ -161,6 +181,8 @@ stay in their own directory.
 | Conventional GRPO zoom | `grpo --no-info-reward` |
 | Full method | SFT, `grpo --merge-mode router`, distillation rounds, `eval --gate-entropy` |
 
+`fastv`, `visionzip` and `qsa` rank the same windows by attention instead
+of the router (training-free, [BASELINES.md](BASELINES.md)).
 `random` merging at the same budget is the control that shows whether the
 router's choice of tokens matters. `lowres` (the whole photo downscaled to
 the same token count) is the uniform-compression baseline.
@@ -197,8 +219,8 @@ the same token count) is the uniform-compression baseline.
   architecture on which the merged forward was checked against the native
   one. The merged path bypasses the model's own forward, so on another model
   anything else that forward does (for example DeepStack injection) would be
-  skipped silently. `--merge-mode`, `router-distill` and the `router` and
-  `random` modes of `router-eval` refuse other model keys before loading
+  skipped silently. `--merge-mode`, `router-distill` and the `router`, `random`,
+  `fastv` and `visionzip` modes of `router-eval` refuse other model keys before loading
   weights. `router-eval` also refuses the `router` mode without `--router`.
 - **Decoding.** The merged decode loop applies only temperature and top-p.
   Native comparisons (`eval`, `grpo`, `router-eval`'s `full` and `lowres`

@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """``python -m infozoom``: bench-convert, train-convert, info-gain, split, build-sft, sft,
-grpo, eval, router-distill, router-eval."""
+grpo, eval, router-distill, router-eval, pareto, select, judge, vllm-probe."""
 
 from __future__ import annotations
 
@@ -70,6 +70,7 @@ def _policy(args, *, train: bool) -> Any:
 
         check_supported(key)  # before any weights load
     adapter = ModelAdapter(key, model_path=args.model)
+    adapter.ple_offload = bool(getattr(args, "ple_offload", False))
     if args.max_memory_gpu:
         adapter.max_memory = _visible_gpu_max_memory(args.max_memory_gpu)
     policy = HFPolicy(
@@ -98,6 +99,8 @@ def _attach_compressor(adapter: Any, args) -> None:
     router = TokenRouter.load(args.router) if getattr(args, "router", None) else None
     adapter.visual_compressor = VisualCompressor(
         adapter, router=router, keep_ratio=args.keep_ratio, window=args.merge_window, mode=mode,
+        fastv_layer=getattr(args, "fastv_layer", None), qsa_layer=getattr(args, "qsa_layer", None),
+        prior_weight=getattr(args, "prior_weight", 0.0) if mode == "router" else 0.0,
     )
 
 
@@ -142,6 +145,7 @@ def _reward(args) -> RewardConfig:
     return RewardConfig(
         lambda_info=args.lambda_info, tau=args.tau,
         lambda_cost=args.lambda_cost, invalid_penalty=args.invalid_penalty,
+        tool_bonus=getattr(args, "tool_bonus", 0.0),
     )
 
 
@@ -180,11 +184,18 @@ def cmd_split(args) -> int:
 def cmd_build_sft(args) -> int:
     samples = _samples(args, args.train_ids)
     _guard(samples, args)
-    paths = {s.image_id: s.image_path for s in samples}
-    rows = [row for path in args.info_gain for row in sft_data.read_jsonl(path)]
-    out, counts = sft_data.build_sft_rows(
-        rows, paths, gain_threshold=args.gain_threshold, max_zooms=args.max_zooms,
-    )
+    if args.from_boxes:
+        if args.info_gain:
+            raise ValueError("--from-boxes builds rows from the samples' target boxes; drop --info-gain")
+        out, counts = sft_data.box_sft_rows(samples, max_zooms=args.max_zooms, pad=args.box_pad)
+    else:
+        if not args.info_gain:
+            raise ValueError("pass --info-gain (or --from-boxes for the box-supervised baseline)")
+        paths = {s.image_id: s.image_path for s in samples}
+        rows = [row for path in args.info_gain for row in sft_data.read_jsonl(path)]
+        out, counts = sft_data.build_sft_rows(
+            rows, paths, gain_threshold=args.gain_threshold, max_zooms=args.max_zooms,
+        )
     sft_data.write_jsonl(args.output, out)
     if args.export_dir:
         export_dir = Path(args.export_dir)
@@ -218,6 +229,11 @@ def cmd_sft(args) -> int:
 def cmd_grpo(args) -> int:
     samples = _samples(args, args.train_ids)
     _guard(samples, args)
+    if args.rollout_engine == "vllm":
+        if not args.vllm_url:
+            raise SystemExit("--rollout-engine vllm needs --vllm-url")
+        if getattr(args, "merge_mode", "none") not in (None, "none"):
+            raise SystemExit("vLLM rollouts see the full visual tokens: --merge-mode needs --rollout-engine hf")
     policy = _policy(args, train=True)
     reward = _reward(args)
     config = grpo.GRPOConfig(
@@ -227,13 +243,28 @@ def cmd_grpo(args) -> int:
         clip_low=args.clip_low, clip_high=args.clip_high, beta=args.beta,
         advantage_scale=args.advantage_scale, save_every=args.save_every, seed=args.seed,
         source_weights=_source_weights(args.source_weights),
+        rollout_workers=args.rollout_workers or (
+            args.images_per_step * args.group_size if args.rollout_engine == "vllm" else 1),
+        tis_cap=args.tis_cap, sync_every=args.sync_every,
     )
     output = Path(args.output)
+    rollout_policy = lora_sync = None
+    if args.rollout_engine == "vllm":
+        from infozoom import vllm_rollout
+
+        client = vllm_rollout.VLLMClient(args.vllm_url, timeout=args.vllm_timeout)
+        rollout_policy = vllm_rollout.VLLMRolloutPolicy.for_policy(policy, client, model=args.vllm_model)
+        lora_sync = vllm_rollout.LoRASync(
+            client, rollout_policy, local_dir=args.vllm_sync_dir or output / "vllm_lora",
+            remote_dir=args.vllm_remote_dir, command=args.vllm_sync_command,
+        )
     _manifest(args, output, "grpo", policy, config=config.to_dict(), reward=reward.to_dict(),
-              train_images=len(samples))
+              train_images=len(samples), rollout_engine=args.rollout_engine,
+              vllm_model=None if rollout_policy is None else rollout_policy.base_model)
     trainer = grpo.GRPOTrainer(
         policy, samples, config=config, reward=reward, output_dir=output,
         scorer_factory=None if args.no_info_reward else _scorer_factory(policy, reward),
+        rollout_policy=rollout_policy, lora_sync=lora_sync,
     )
     trainer.train()
     return 0
@@ -252,11 +283,19 @@ def cmd_eval(args) -> int:
         scorer_factory=_scorer_factory(policy, reward) if args.score_gains else None,
         reward=reward, output_path=output / "episodes.jsonl",
         gate_threshold=args.gate_entropy, record_gate=args.gate_record,
+        runner=_runner(args),
     )
     (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     _manifest(args, output, "eval", policy, summary=summary)
     print(json.dumps(summary, indent=2))
     return 0
+
+
+def _runner(args) -> Any:
+    from infozoom.baselines import make_runner
+
+    return make_runner(getattr(args, "baseline", "none"), side=args.random_side,
+                       threshold=args.search_threshold, seed=getattr(args, "seed", 0))
 
 
 def _read_rows(paths: Optional[List[str]]) -> List[dict]:
@@ -272,6 +311,7 @@ def _frozen_adapter(args) -> Any:
     if not key:
         raise SystemExit(f"Could not resolve model key for {args.model}")
     adapter = ModelAdapter(key, model_path=args.model)
+    adapter.ple_offload = bool(getattr(args, "ple_offload", False))
     adapter.attn_implementation = args.attn_implementation
     if args.max_memory_gpu:
         adapter.max_memory = _visible_gpu_max_memory(args.max_memory_gpu)
@@ -317,7 +357,7 @@ def cmd_router_eval(args) -> int:
 
     if "router" in args.modes and not args.router:
         raise ValueError("--modes includes router: pass --router (or drop router from --modes)")
-    if {"router", "random"} & set(args.modes):
+    if {"router", "random", "fastv", "visionzip", "qsa"} & set(args.modes):
         check_supported(args.model_key or resolve_model_key(args.model))
     samples = _samples(args, args.ids, need_ids=True)
     if args.limit:
@@ -332,6 +372,7 @@ def cmd_router_eval(args) -> int:
     summary = distill.encoding_eval(
         adapter, samples, configs, router=router, window=args.merge_window,
         max_new_tokens=args.max_new_tokens, output_path=output / "encoding_rows.jsonl",
+        fastv_layer=args.fastv_layer, qsa_layer=args.qsa_layer, prior_weight=args.prior_weight,
     )
     (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     _manifest(args, output, "router-eval", None, summary=summary)
@@ -359,6 +400,8 @@ def _model_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--model", required=True, help="Local model path")
     p.add_argument("--model-key", default=None, choices=sorted(MODEL_SPECS))
     p.add_argument("--max-memory-gpu", default=None, help="Per-visible-GPU memory budget, e.g. 40GiB")
+    p.add_argument("--ple-offload", action="store_true",
+                   help="Qwen4: keep the PLE n-gram embedding tables in CPU memory")
     p.add_argument("--attn-implementation", default="sdpa", choices=["sdpa", "eager"])
     p.add_argument("--no-gradient-checkpointing", action="store_true")
     from infozoom.policy import DEFAULT_LORA_TARGETS
@@ -372,10 +415,20 @@ def _model_args(p: argparse.ArgumentParser) -> None:
 def _merge_args(p: argparse.ArgumentParser, *, with_mode: bool = True) -> None:
     p.add_argument("--router", default=None, help="router.pt from router-distill")
     if with_mode:
-        p.add_argument("--merge-mode", default="none", choices=["none", "router", "random"],
-                       help="Merge the photo's visual tokens before the language model")
+        p.add_argument("--merge-mode", default="none",
+                       choices=["none", "router", "random", "fastv", "visionzip", "qsa"],
+                       help="Merge the photo's visual tokens before the language model "
+                            "(fastv / visionzip / qsa: training-free rankings)")
         p.add_argument("--keep-ratio", type=float, default=0.5, help="Token budget of the photo")
     p.add_argument("--merge-window", type=int, default=2, help="Merge window side (tokens)")
+    p.add_argument("--fastv-layer", type=int, default=None,
+                   help="fastv: decoder layer whose attention ranks the tokens "
+                        "(default: first full-attention layer from index 2)")
+    p.add_argument("--qsa-layer", type=int, default=None,
+                   help="qsa / --prior-weight: sparse-attention layer whose indexer gives the prior "
+                        "(default: the first)")
+    p.add_argument("--prior-weight", type=float, default=0.0,
+                   help="router: add this times log(sparse-attention prior) to the router logit")
 
 
 def _reward_args(p: argparse.ArgumentParser) -> None:
@@ -383,13 +436,15 @@ def _reward_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--tau", type=float, default=1.0, help="Clip of each marginal Delta-SI")
     p.add_argument("--lambda-cost", type=float, default=0.1, help="Weight of crop image tokens / photo image tokens")
     p.add_argument("--invalid-penalty", type=float, default=0.2)
+    p.add_argument("--tool-bonus", type=float, default=0.0,
+                   help="DeepEyes-style bonus when the answer is right and the episode zoomed")
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m infozoom", description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    from infozoom import benchmarks, info_gain_cli, train_data
+    from infozoom import benchmarks, info_gain_cli, judge, pareto, selection, train_data, vllm_rollout
 
     benchmarks.add_parser(sub)
     train_data.add_parser(sub)
@@ -406,7 +461,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("build-sft", help="Cold-start trajectories from info-gain rows")
     _data_args(p)
-    p.add_argument("--info-gain", nargs="+", required=True, help="info_gain.jsonl file(s)")
+    p.add_argument("--info-gain", nargs="+", default=None, help="info_gain.jsonl file(s)")
+    p.add_argument("--from-boxes", action="store_true",
+                   help="Baseline: one zoom on the annotated target boxes, then the answer (no Delta-SI)")
+    p.add_argument("--box-pad", type=float, default=0.1, help="--from-boxes: padding, share of the box size")
     p.add_argument("--train-ids", required=True, help="Only these images (training split)")
     p.add_argument("--gain-threshold", type=float, default=0.05)
     p.add_argument("--max-zooms", type=int, default=3)
@@ -450,6 +508,23 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Draw images by source with these weights (e.g. geo=1 viscot_textvqa=0.5); "
                         "every source in the training set needs a weight")
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--rollout-engine", default="hf", choices=["hf", "vllm"],
+                   help="Sample episodes with the trainer's model, or on a vLLM server (docs/SERVER.md)")
+    p.add_argument("--vllm-url", default=None, help="vLLM server, e.g. http://gpu4090:8000")
+    p.add_argument("--vllm-model", default=None, help="Served base-model name (default: the first served)")
+    p.add_argument("--vllm-sync-dir", default=None,
+                   help="Where LoRA snapshots for the server are saved (default: OUTPUT/vllm_lora)")
+    p.add_argument("--vllm-remote-dir", default=None,
+                   help="The sync dir as the server sees it (default: the same path)")
+    p.add_argument("--vllm-sync-command", default=None,
+                   help="Copy command run after each save, with {local} and {remote}, "
+                        "e.g. 'rsync -a {local}/ gpu4090:{remote}/'")
+    p.add_argument("--vllm-timeout", type=float, default=600.0)
+    p.add_argument("--sync-every", type=int, default=1, help="Push the LoRA to the server every N steps")
+    p.add_argument("--rollout-workers", type=int, default=0,
+                   help="Concurrent episodes (default: all episodes of a step with vLLM, 1 with hf)")
+    p.add_argument("--tis-cap", type=float, default=2.0,
+                   help="Cap of the truncated importance weight for trainer/sampler mismatch")
     _merge_args(p)
     p.set_defaults(func=cmd_grpo)
 
@@ -468,6 +543,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Answer directly when the max answer-token entropy (nats) is at most this")
     p.add_argument("--gate-record", action="store_true",
                    help="Record the gate for every image without applying it (threshold sweep)")
+    p.add_argument("--baseline", default="none", choices=["none", "random", "search"],
+                   help="Training-free zoom baseline instead of the policy's own episode")
+    p.add_argument("--random-side", type=float, default=0.5, help="random: crop side (share of the image)")
+    p.add_argument("--search-threshold", type=float, default=0.3,
+                   help="search: stop when the answer entropy (nats) is at most this")
+    p.add_argument("--seed", type=int, default=0)
     _merge_args(p)
     p.set_defaults(func=cmd_eval)
 
@@ -496,12 +577,17 @@ def build_parser() -> argparse.ArgumentParser:
     _merge_args(p, with_mode=False)
     p.add_argument("--ids", default=None, help="Evaluation ids (required with --gt)")
     p.add_argument("--modes", nargs="+", default=["full", "router", "random", "lowres"],
-                   choices=["full", "router", "random", "lowres"])
+                   choices=["full", "router", "random", "fastv", "visionzip", "qsa", "lowres"])
     p.add_argument("--keep-ratios", type=float, nargs="+", default=[0.25, 0.5, 0.75])
     p.add_argument("--max-new-tokens", type=int, default=16)
     p.add_argument("--limit", type=int, default=None)
     p.add_argument("--output", required=True)
     p.set_defaults(func=cmd_router_eval)
+
+    pareto.add_parser(sub)
+    selection.add_parser(sub)
+    judge.add_parser(sub)
+    vllm_rollout.add_parser(sub)
     return parser
 
 

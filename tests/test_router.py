@@ -419,3 +419,180 @@ def test_feature_cache_is_float32_and_tied_to_the_model(tmp_path):
     np.savez(legacy / "img.npz", features=feats.astype(np.float16), rows=2, cols=2)
     with pytest.raises(ValueError, match="no cache_meta.json"):
         distill.FeatureSource(adapter("/m/a"), cache_dir=legacy)
+
+
+def test_fastv_and_visionzip_rankings_on_tiny_qwen4(tmp_path):
+    import sys
+
+    from infozoom.adapter import ModelAdapter
+    from infozoom.compress import VisualCompressor
+
+    root = _tiny_qwen4(tmp_path / "tiny")
+    adapter = ModelAdapter("qwen4", model_path=root)
+    image = Image.fromarray((np.random.default_rng(1).random((96, 128, 3)) * 255).astype("uint8"))
+    inputs = adapter.build_inputs([image], "In which country was the photo taken?")
+    target = adapter.tokenizer("<answer>France</answer>", add_special_tokens=False)["input_ids"]
+    native = adapter.sequence_logprobs(inputs, target).float()
+    config = adapter.model.model.language_model.config
+    before = config._attn_implementation
+
+    for mode in ("fastv", "visionzip"):
+        adapter.visual_compressor = VisualCompressor(adapter, mode=mode, keep_ratio=1.0)
+        assert torch.allclose(adapter.sequence_logprobs(inputs, target).float(), native, atol=1e-5)
+        adapter.visual_compressor = VisualCompressor(adapter, mode=mode, keep_ratio=0.5)
+        merged = adapter.sequence_logprobs(inputs, target)
+        stats = adapter.visual_compressor.last_stats
+        assert stats["image_tokens_after"] < stats["image_tokens_before"] and torch.isfinite(merged).all()
+        assert len(adapter.generate_ids(inputs, max_new_tokens=3)) >= 1
+        assert config._attn_implementation == before
+    model = adapter.model.model
+    assert not any(m._forward_hooks or m._forward_pre_hooks for m in model.modules())
+
+    # FastV reads the first full-attention layer from index 2 (layer types: linear, sparse, ...).
+    fastv = VisualCompressor(adapter, mode="fastv", keep_ratio=0.5)
+    assert fastv.fastv_layer_index() == 3
+    with pytest.raises(ValueError, match="not a full-attention layer"):
+        VisualCompressor(adapter, mode="fastv", keep_ratio=0.5, fastv_layer=0).fastv_layer_index()
+    prepared = adapter._to_device(dict(inputs), torch)
+    fastv.prepare(prepared)
+    rows, cols = fastv.grids(prepared)[0]
+    assert fastv.last_stats["photo"]["n_before"] == rows * cols
+
+    # The VisionZip scores replicate the last vision block's own attention.
+    visual = model.visual
+    attn = visual.blocks[-1].attn
+    rotary = sys.modules[type(attn).__module__].apply_rotary_pos_emb_vision
+    seen = {}
+    pre = attn.register_forward_pre_hook(lambda m, a, k: seen.update(args=a, kwargs=k), with_kwargs=True)
+    post = attn.register_forward_hook(lambda m, a, o: seen.update(out=o))
+    zip_ = VisualCompressor(adapter, mode="visionzip", keep_ratio=0.5)
+    zip_.prepare(prepared)
+    pre.remove()
+    post.remove()
+    hidden, kwargs = seen["args"][0], seen["kwargs"]
+    n = hidden.shape[0]
+    with torch.no_grad():
+        q, k, v = attn.qkv(hidden).reshape(n, 3, attn.num_heads, -1).permute(1, 0, 2, 3).unbind(0)
+        q, k = rotary(q, k, *kwargs["position_embeddings"])
+        weights = (torch.einsum("qhd,khd->hqk", q.float(), k.float()) * attn.scaling).softmax(-1)
+        out = attn.proj(torch.einsum("hqk,khd->qhd", weights, v.float()).reshape(n, -1).to(v.dtype))
+    # The model may run in bfloat16: compare at that precision.
+    assert torch.allclose(out.float(), seen["out"].float(), atol=5e-2, rtol=5e-2)
+    received = weights.sum(dim=(0, 1)) / (n * attn.num_heads)
+    expected = received.view(-1, int(visual.spatial_merge_unit)).mean(1).cpu().numpy()
+    assert np.allclose(zip_._vision_scores, expected, atol=1e-5)
+
+
+def test_ple_offload_keeps_tables_on_cpu_on_tiny_qwen4(tmp_path):
+    from infozoom.adapter import PLE_TABLE_SUFFIX, ModelAdapter
+    from infozoom.policy import HFPolicy
+
+    root = _tiny_qwen4(tmp_path / "tiny")
+    image = Image.fromarray((np.random.default_rng(2).random((96, 128, 3)) * 255).astype("uint8"))
+    prompt = "In which country was the photo taken?"
+    native = ModelAdapter("qwen4", model_path=root)
+    inputs = native.build_inputs([image], prompt)
+    target = native.tokenizer("<answer>France</answer>", add_special_tokens=False)["input_ids"]
+    expected = native.sequence_logprobs(inputs, target).float()
+    expected_ids = native.generate_ids(inputs, max_new_tokens=5, unmodified=True)
+
+    adapter = ModelAdapter("qwen4", model_path=root)
+    adapter.ple_offload = True
+    adapter.load_processor()
+    got = adapter.sequence_logprobs(inputs, target).float()
+    tables = [m for n, m in adapter.model.named_modules() if n.endswith(PLE_TABLE_SUFFIX)]
+    assert tables and all(t.weight.device.type == "cpu" for t in tables)
+    assert adapter.ple_offloaded_bytes == sum(t.weight.numel() * t.weight.element_size() for t in tables)
+    assert any(p.device.type == "cuda" for p in adapter.model.parameters()) or not torch.cuda.is_available()
+    assert torch.allclose(got.cpu(), expected.cpu(), atol=1e-4)
+    assert adapter.generate_ids(inputs, max_new_tokens=5, unmodified=True) == expected_ids
+
+    # LoRA training on top: gradients reach the adapters, the tables stay put.
+    policy = HFPolicy(adapter, attn_implementation="eager")
+    policy.apply_lora(rank=2, alpha=4)
+    policy.logprobs(inputs, target, grad=True).sum().backward()
+    assert any(p.grad is not None for p in policy.trainable_parameters())
+    assert all(t.weight.device.type == "cpu" for t in tables)
+
+    with pytest.raises(ValueError, match="Qwen4"):
+        other = ModelAdapter("qwen3vl", model_path=root)
+        other.ple_offload = True
+        other.load_model()
+
+
+def test_qsa_prior_replicates_the_indexer_on_tiny_qwen4(tmp_path):
+    from infozoom.adapter import ModelAdapter
+    from infozoom.compress import VisualCompressor, qsa_block_scores
+
+    root = _tiny_qwen4(tmp_path / "tiny")
+    adapter = ModelAdapter("qwen4", model_path=root)
+    image = Image.fromarray((np.random.default_rng(3).random((96, 128, 3)) * 255).astype("uint8"))
+    inputs = adapter.build_inputs([image], "In which country was the photo taken? Look closely at the signs.")
+    target = adapter.tokenizer("<answer>France</answer>", add_special_tokens=False)["input_ids"]
+    native = adapter.sequence_logprobs(inputs, target).float()
+
+    # The vectorised block scores give the indexer's own top-k blocks for every query.
+    indexer = adapter.model.model.language_model.layers[1].self_attn.indexer
+    seen = {}
+    pre = indexer.register_forward_pre_hook(lambda m, a: seen.update(hidden=a[0], rope=a[1]))
+    post = indexer.register_forward_hook(lambda m, a, o: seen.update(mask=o))
+    with torch.no_grad():
+        adapter.model(**adapter._to_device(dict(inputs), torch))
+    pre.remove()
+    post.remove()
+    with torch.no_grad():
+        scores = qsa_block_scores(indexer, seen["hidden"], seen["rope"])
+    mask = seen["mask"][0, 0]
+    selected = mask if mask.dtype == torch.bool else mask == 0
+    ratio, top = int(indexer.compress_ratio), int(indexer.block_topk)
+    n_blocks = scores.shape[1]
+    assert n_blocks > top
+    checked = 0
+    for query in range(scores.shape[0]):
+        visible = int(torch.isfinite(scores[query]).sum())
+        if visible <= top:
+            continue
+        ours = set(scores[query].topk(top).indices.tolist())
+        theirs = {b for b in range(visible) if bool(selected[query, b * ratio])}
+        assert ours == theirs, query
+        checked += 1
+    assert checked > 5
+
+    for prior_weight in (0.0, 1.0):
+        mode = "router" if prior_weight else "qsa"
+        net = router.TokenRouter(dim=64, hidden=8)
+        full = VisualCompressor(adapter, router=net, mode=mode, keep_ratio=1.0, prior_weight=prior_weight)
+        adapter.visual_compressor = full
+        assert torch.allclose(adapter.sequence_logprobs(inputs, target).float(), native, atol=1e-5)
+        adapter.visual_compressor = VisualCompressor(adapter, router=net, mode=mode, keep_ratio=0.5,
+                                                     prior_weight=prior_weight)
+        assert torch.isfinite(adapter.sequence_logprobs(inputs, target)).all()
+        assert adapter.visual_compressor.last_stats["image_tokens_after"] < \
+            adapter.visual_compressor.last_stats["image_tokens_before"]
+    compressor = adapter.visual_compressor
+    assert compressor.qsa_layer_index() == 1
+    prepared = adapter._to_device(dict(inputs), torch)
+    with pytest.raises(ValueError, match="not a sparse-attention layer"):
+        VisualCompressor(adapter, mode="qsa", qsa_layer=0).qsa_layer_index()
+    with pytest.raises(ValueError, match="prior_weight"):
+        VisualCompressor(adapter, mode="random", prior_weight=1.0)
+    rows, cols = compressor.grids(prepared)[0]
+    assert compressor.last_stats["photo"]["n_before"] == rows * cols
+
+
+def test_attention_boxes_on_tiny_qwen4(tmp_path):
+    from infozoom.adapter import ModelAdapter
+    from infozoom.compress import VisualCompressor
+    from infozoom.info_gain_cli import _attention_boxes
+
+    root = _tiny_qwen4(tmp_path / "tiny")
+    adapter = ModelAdapter("qwen4", model_path=root)
+    image = Image.fromarray((np.random.default_rng(4).random((128, 128, 3)) * 255).astype("uint8"))
+    prompt = "In which country was the photo taken?"
+    ranker = VisualCompressor(adapter, mode="qsa", keep_ratio=1.0)
+    boxes = _attention_boxes(adapter, ranker, image, prompt, (1 / 3, 1 / 2))
+    assert 1 <= len(boxes) <= 2
+    assert all(0 <= b[0] < b[2] <= 1 and 0 <= b[1] < b[3] <= 1 for b in boxes)
+    inputs = adapter._to_device(dict(adapter.build_inputs([image], prompt)), torch)
+    prior, rows, cols = ranker.attention_map(inputs)
+    assert prior.shape == (rows * cols,) and prior.sum() == pytest.approx(1.0) and (prior >= 0).all()

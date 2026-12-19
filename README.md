@@ -13,11 +13,13 @@ uncertainty gate lets confident samples answer in one pass.
 
 | Step | What | Doc |
 | --- | --- | --- |
-| 1 | Delta-SI (and closed-set dH) of clue, grid and random crops; validation gates | [docs/INFO_GAIN.md](docs/INFO_GAIN.md) |
+| 1 | Delta-SI (and closed-set dH) of clue, grid, white-box attention and random crops; validation gates | [docs/INFO_GAIN.md](docs/INFO_GAIN.md) |
 | 2 | Zoom/answer protocol, SFT cold start, budget-aware GRPO with a marginal Delta-SI reward | [docs/ZOOM_TRAINING.md](docs/ZOOM_TRAINING.md) |
-| 3 | Information-density router, visual token merging, uncertainty gate, inverse distillation | [docs/ROUTER_DISTILL.md](docs/ROUTER_DISTILL.md) |
+| 3 | Information-density router with Qwen4's sparse-attention prior, visual token merging, uncertainty gate, inverse distillation | [docs/ROUTER_DISTILL.md](docs/ROUTER_DISTILL.md) |
 | - | Answer types (country, multiple choice, open) and benchmarks (V*Bench, HR-Bench 4K/8K, InfographicVQA) | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) |
 | - | Training sets beyond geolocation (Visual-CoT), mixing and source weights | [docs/TRAINING_DATA.md](docs/TRAINING_DATA.md) |
+| - | Two-machine training (L20 trainer + 4090 vLLM sampler), `vllm-probe` | [docs/SERVER.md](docs/SERVER.md) |
+| - | Same-base baselines: random / searched zooms, DeepEyes-style reward, box-supervised SFT, FastV- and VisionZip-style and QSA token ranking | [docs/BASELINES.md](docs/BASELINES.md) |
 
 ## Install
 
@@ -37,10 +39,14 @@ python scripts/analyze_info_gain.py ...  # validation gates
 python -m infozoom split ...           # cluster-level train/val split
 python -m infozoom build-sft ...       # cold-start trajectories
 python -m infozoom sft ...
+python -m infozoom select ...          # GRPO training ids by difficulty
 python -m infozoom grpo ...
 python -m infozoom eval ...
 python -m infozoom router-distill ...
 python -m infozoom router-eval ...
+python -m infozoom pareto ...          # token-accuracy front across eval / router-eval runs
+python -m infozoom judge ...           # LLM fallback for multiple-choice replies (evaluation only)
+python -m infozoom vllm-probe ...      # check a vLLM server before --rollout-engine vllm
 python scripts/probe_model_architecture.py --model-key qwen4 --instantiate
 ```
 
@@ -75,14 +81,20 @@ training commands refuse them too.
 
 All components are unit-tested and have run end to end on random tiny
 `qwen4_exp` checkpoints. Nothing has been trained on the real
-Qwen4-35B-A3B yet. The benchmark converters are tested on fixtures and the
-V*Bench question file; they have not been run on the full HR-Bench and
-InfographicVQA downloads. The Visual-CoT converter is tested on fixtures
-and on the real metadata files; it has not been run on the extracted images.
-Not implemented: a ZoomBench converter, a high-resolution training set, the
-token-accuracy Pareto summary across the four configurations, a
-sparse-attention prior for the router, white-box attention in the cold start,
-hard-example selection for GRPO, and PLE offloading.
+Qwen4-35B-A3B yet.
+
+- **Benchmark converters.** Tested on fixtures, the V*Bench question file
+  and the first rows of the real `hr_bench_4k.tsv`. They have not been run
+  on the full HR-Bench and InfographicVQA downloads.
+- **Visual-CoT converter.** Tested on fixtures and on the real metadata
+  files; it has not been run on the extracted images.
+- **vLLM rollouts and LoRA hot-loading.** Tested against a fake of the vLLM
+  API only; run `vllm-probe` on the server first.
+- **PLE offloading, the QSA prior and attention boxes.** Tested on tiny
+  checkpoints. The real checkpoint's PLE and indexer sizes are not known
+  yet.
+
+Not implemented: a ZoomBench converter and a high-resolution training set.
 
 ## Tests
 

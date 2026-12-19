@@ -5,6 +5,11 @@
         + lambda_info * sum_k clip(dSI(c_k | c_<k), 0, tau)
         - lambda_cost * (image tokens of all crops / image tokens of the photo)
         - invalid_penalty * (invalid replies + truncation)
+        + tool_bonus * [accuracy > 0 and at least one zoom]
+
+* The last term is the conditional tool reward of DeepEyes (Zheng et al.,
+  2025, Eq. 2), off by default; with ``lambda_info = lambda_cost = 0`` the
+  reward is the DeepEyes baseline (accuracy, format, conditional bonus).
 
 * accuracy is 1/0 for countries and option letters and ANLS for open
   answers (``tasks.TaskSpec.score``).
@@ -31,6 +36,7 @@ class RewardConfig:
     tau: float = 1.0
     lambda_cost: float = 0.1
     invalid_penalty: float = 0.2
+    tool_bonus: float = 0.0                 # DeepEyes-style: paid only when right and zoomed
     scorer_prompt: str = INFO_GAIN_PROMPT   # geolocation; other tasks use their own question
 
     def to_dict(self) -> Dict[str, Any]:
@@ -115,11 +121,13 @@ def episode_reward(
         cost = float(len(trajectory.boxes))
     info = sum(min(max(g, 0.0), config.tau) for g in gains)
     invalid = trajectory.n_invalid + (1 if trajectory.truncated else 0)
+    tool = 1.0 if accuracy > 0 and trajectory.boxes else 0.0
     total = (
         accuracy
         + config.lambda_info * info
         - config.lambda_cost * cost
         - config.invalid_penalty * invalid
+        + config.tool_bonus * tool
     )
     breakdown = {
         "total": float(total),
@@ -128,6 +136,7 @@ def episode_reward(
         "gains": [float(g) for g in gains],
         "cost": float(cost),
         "invalid": int(invalid),
+        "tool": tool,
     }
     trajectory.reward = breakdown
     return breakdown

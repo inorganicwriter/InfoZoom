@@ -198,10 +198,20 @@ def _b64_png(color):
 
 
 def test_hrbench_conversion_shares_images(tmp_path):
-    header = "index\tquestion\tanswer\tcategory\tA\tB\tC\tD\tcycle_category\timage\n"
+    # Column order and quoting as in the released hr_bench_4k.tsv.
+    def line(*values):
+        return "\t".join(f'"{v}"' for v in values)
+
+    header = line("index", "answer", "question", "A", "B", "C", "D", "category", "cycle_category", "image") + "\n"
     lines = [
-        f"0\tColour of the sign?\tA\tFSP\tred\tblue\tgreen\tblack\tcycle1\t{_b64_png((255, 0, 0))}",
-        "1\tColour of the sign?\tD\tFSP\tblue\tgreen\tblack\tred\tcycle2\t0",
+        line(0, "A", "Colour of the sign?", "red", "blue", "green", "black", "single", "cycle1",
+             _b64_png((255, 0, 0))),
+        line(1, "D", "Colour of the sign?", "blue", "green", "black", "red", "single", "cycle2", 0),
+        # The released files repeat the image bytes in every cycle.
+        line(2, "B", "Colour of the sign?", "black", "red", "blue", "green", "single", "cycle3",
+             _b64_png((255, 0, 0))),
+        line(3, "A", "Colour of the box?", "green", "red", "blue", "black", "cross", "cycle1",
+             _b64_png((0, 255, 0))),
     ]
     tsv = tmp_path / "hr_bench_4k.tsv"
     tsv.write_text(header + "\n".join(lines) + "\n", encoding="utf-8")
@@ -210,10 +220,15 @@ def test_hrbench_conversion_shares_images(tmp_path):
                      str(tmp_path / "img"), "--output", str(output)])
     assert code == 0
     samples, _ = zdata.load_task_samples(output)
-    assert [s.image_id for s in samples] == ["hrbench_4k_0", "hrbench_4k_1"]
-    assert samples[0].image_path == samples[1].image_path and samples[0].image_path.endswith(".png")
-    assert samples[0].cluster_id == samples[1].cluster_id == "hrbench_4k:image0"
-    assert [s.group for s in samples] == ["cycle1", "cycle2"]
+    by_id = {s.image_id: s for s in samples}
+    assert set(by_id) == {f"hrbench_4k_{i}" for i in range(4)}
+    first, ref, repeat, other = (by_id[f"hrbench_4k_{i}"] for i in range(4))
+    assert first.image_path == ref.image_path == repeat.image_path and first.image_path.endswith(".png")
+    assert first.cluster_id == ref.cluster_id == repeat.cluster_id == "hrbench_4k:image0"
+    assert other.image_path != first.image_path and other.cluster_id == "hrbench_4k:image3"
+    assert len(list((tmp_path / "img").iterdir())) == 2
+    assert [by_id[f"hrbench_4k_{i}"].group for i in range(3)] == ["cycle1", "cycle2", "cycle3"]
+    samples = [first, ref]
     assert samples[1].choices == ["blue", "green", "black", "red"] and samples[1].gold == "D"
     with Image.open(samples[0].image_path) as image:
         assert image.getpixel((0, 0)) == (255, 0, 0)
@@ -237,17 +252,17 @@ def test_infovqa_conversion(tmp_path):
 
 def test_benchmark_metrics_average_cycles():
     rows = [
-        {"source": "hrbench_4k", "category": "FSP", "group": "c1", "score": 1.0, "correct": True},
-        {"source": "hrbench_4k", "category": "FSP", "group": "c1", "score": 1.0, "correct": True},
-        {"source": "hrbench_4k", "category": "FCP", "group": "c1", "score": 1.0, "correct": True},
-        {"source": "hrbench_4k", "category": "FSP", "group": "c2", "score": 0.0, "correct": False},
+        {"source": "hrbench_4k", "category": "single", "group": "c1", "score": 1.0, "correct": True},
+        {"source": "hrbench_4k", "category": "single", "group": "c1", "score": 1.0, "correct": True},
+        {"source": "hrbench_4k", "category": "cross", "group": "c1", "score": 1.0, "correct": True},
+        {"source": "hrbench_4k", "category": "single", "group": "c2", "score": 0.0, "correct": False},
         {"source": "vstar", "category": "relative_position", "score": 0.0, "correct": False},
         {"source": "vstar", "category": "direct_attributes", "score": 1.0, "correct": True},
     ]
     out = benchmarks.benchmark_metrics(rows)
     assert out["hrbench_4k"]["accuracy"] == pytest.approx(0.5)      # mean of 1.0 and 0.0
     assert out["hrbench_4k"]["groups"] == 2
-    assert out["hrbench_4k"]["categories"]["FSP"]["accuracy"] == pytest.approx(0.5)
+    assert out["hrbench_4k"]["categories"]["single"]["accuracy"] == pytest.approx(0.5)
     assert out["vstar"]["accuracy"] == pytest.approx(0.5) and out["vstar"]["groups"] is None
     assert benchmarks.box_coverage([0, 0, 0.5, 0.5], [0.25, 0.25, 0.75, 0.75]) == pytest.approx(0.25)
 
@@ -337,7 +352,7 @@ def test_evaluate_reports_benchmarks_and_target_hits(tmp_path):
     for k, (box, group) in enumerate([([0.0, 0.0, 0.3, 0.3], "c1"), ([0.6, 0.6, 0.9, 0.9], "c2")]):
         _photo().save(tmp_path / f"{k}.png")
         rows.append(_row(f"q{k}", image=f"{k}.png", choices=list(CHOICES), gold="B",
-                         target_boxes=[box], group=group, category="FSP"))
+                         target_boxes=[box], group=group, category="single"))
     samples, _ = zdata.load_task_samples(_task_jsonl(tmp_path, rows))
     summary = grpo.evaluate(ZoomThenAnswer("B"), samples, max_zooms=1,
                             output_path=tmp_path / "episodes.jsonl")
@@ -347,3 +362,6 @@ def test_evaluate_reports_benchmarks_and_target_hits(tmp_path):
     assert summary["target_found_rate"] == pytest.approx(0.5)
     first = json.loads((tmp_path / "episodes.jsonl").read_text().splitlines()[0])
     assert first["target_hits"] == [True] and first["source"] == "vstar"
+    turns_prompt = sum(t["prompt_tokens"] for t in first["turns"])
+    assert first["prompt_tokens"] == turns_prompt and first["gate_applied"] is False
+    assert first["generated_tokens"] == sum(t["n_generated_tokens"] for t in first["turns"])

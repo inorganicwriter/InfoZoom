@@ -100,13 +100,15 @@ def source_means(rows: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
-def clue_vs_random(rows: Sequence[Dict[str, Any]], *, seed: int = 0) -> Dict[str, Any]:
+def clue_vs_random(rows: Sequence[Dict[str, Any]], *, seed: int = 0, source: str = "clue") -> Dict[str, Any]:
+    """Delta-SI of ``source`` crops (clue or attention boxes) minus their
+    size-matched random boxes, averaged per image."""
     values, clusters = [], []
     for row in rows:
         cands = row.get("candidates", [])
         by_id = {c["candidate_id"]: c for c in cands}
         diffs = []
-        for clue in (c for c in cands if c["source"] == "clue"):
+        for clue in (c for c in cands if c["source"] == source):
             matched = [
                 float(c["delta_si"]) for c in cands
                 if c["source"] == "random" and c.get("matched_to") == clue["candidate_id"]
@@ -304,6 +306,8 @@ def analyze(
         "marginal_steps": marginal_steps(rows),
         "entropy": entropy_summary(rows),
     }
+    if any(c.get("source") == "attention" for r in rows for c in r.get("candidates", [])):
+        report["attention_vs_random"] = clue_vs_random(rows, seed=seed, source="attention")
     if whitebox_dir:
         report["attention"] = attention_agreement(rows, whitebox_dir, seed=seed)
     return report

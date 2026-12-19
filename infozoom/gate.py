@@ -67,9 +67,21 @@ def answer_gate(
     max_new_tokens: int = 24,
 ) -> GateResult:
     """Greedy forced-prefix answer and its token entropies."""
-    adapter = policy.adapter
     messages = [protocol.first_user_message(prompt or protocol.agent_prompt(max_zooms))]
-    inputs = policy.build_chat_inputs(messages, [image])
+    return forced_answer(policy, messages, [image], max_new_tokens=max_new_tokens)
+
+
+def forced_answer(
+    policy: Any,
+    messages: List[Dict[str, Any]],
+    images: Sequence[Any],
+    *,
+    max_new_tokens: int = 24,
+) -> GateResult:
+    """Greedy answer after ``messages`` with the reply forced to open with
+    ``<answer>``, and the entropies of its answer tokens."""
+    adapter = policy.adapter
+    inputs = policy.build_chat_inputs(messages, list(images))
     prefix = [int(v) for v in adapter.tokenizer(ANSWER_OPEN, add_special_tokens=False)["input_ids"]]
     forced = append_input_tokens(inputs, prefix)
     ids = list(policy.generate_ids(forced, max_new_tokens=max_new_tokens, temperature=0.0, top_p=1.0))

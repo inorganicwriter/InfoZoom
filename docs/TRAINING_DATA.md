@@ -101,6 +101,33 @@ python -m infozoom grpo --samples data/train/imageo.jsonl data/train/viscot.json
   --model "$QWEN4_PATH" --model-key qwen4 --init-lora .../sft/final --output ...
 ```
 
+## Difficulty selection
+
+A GRPO group teaches only when its episodes earn different rewards. `select`
+reads `info-gain` rows made with `--generate` and keeps the images worth
+rollouts. The output is an ids CSV for `grpo --train-ids`, plus a
+`.report.json` with counts per kind and source.
+
+| Kind | Rule (defaults) | Kept |
+| --- | --- | --- |
+| `zoom` | a crop raises the gold log-likelihood by at least `--gain-min 0.05`, and the photo alone is not confidently right | all |
+| `easy` | right with the photo alone and `p_gold >= --p-easy 0.9` | `--keep-easy 0.25` of them; with the cost term they teach not to zoom |
+| `hopeless` | wrong with the photo, wrong with the top crop, and no crop reaches the gain threshold | none |
+| `uncertain` | everything else | all |
+
+- **`p_gold`.** The probability of the whole gold answer with the photo
+  alone, `exp(base.logp_sum)`.
+- **Unusable rows.** Rows that are invalid or lack the generation check are
+  dropped and counted.
+- **A proxy.** The greedy answers stand in for GRPO's sampled ones, so this
+  filters out wasted rollouts; it does not predict flat groups exactly.
+
+```bash
+python -m infozoom select --info-gain .../info_gain.jsonl \
+  --train-ids data/experiments/zoom/mix_split/train_ids.csv \
+  --output data/experiments/zoom/grpo_ids.csv
+```
+
 ## Not covered
 
 - **Image resolution.** Visual-CoT images are mostly at most about 1000 px on
@@ -112,7 +139,3 @@ python -m infozoom grpo --samples data/train/imageo.jsonl data/train/viscot.json
   `flickr30k`, `gqa`, `v7w`, `openimages` and `textcap` metadata and the
   `cot/v7w` folder have not been checked against the real files. A wrong
   folder shows up as `no_image` in the summary.
-- **Difficulty selection.** Rows are not selected by difficulty: there is no
-  filtering of images the model always or never answers correctly. Use
-  `info-gain` rows (`generation.base.correct`, the best marginal gain) to
-  pick `--train-ids` if flat GRPO groups dominate.

@@ -46,9 +46,23 @@ dSI(c | C) = mean_t log P(y*_t | y*_<t, [v, C, c], q) - mean_t log P(y*_t | y*_<
 | `clue` | The model's own clue boxes, padded by 10% with a 0.15 minimum side; boxes covering ≥ 90% of the image are skipped | Self-reported regions |
 | `random` | `--random-per-clue` boxes with the size of each clue box at uniform positions | Null for the clue boxes ("any extra image helps") |
 | `grid` | An `--grid` × `--grid` partition | Unbiased coverage; compared with attention maps |
+| `attention` (`--attention-boxes`, Qwen4) | For each `--attention-sides` fraction (default 1/3 and 1/2 of each side), the window of the photo's token grid with the most sparse-attention mass for the question; each also gets `--random-per-clue` size-matched random boxes | White-box candidates: where the model itself reads the photo |
 
-Only `clue` and `grid` crops can be chosen by the greedy steps and by the
-generation check.
+`clue`, `grid` and `attention` crops can be chosen by the greedy steps and by
+the generation check. So with `--attention-boxes` the SFT cold start
+(`build-sft --info-gain`) zooms on an attention box whenever it has the
+largest Delta-SI.
+
+**Attention boxes.** The attention mass is the QSA prior of
+[ROUTER_DISTILL.md](ROUTER_DISTILL.md) §1:
+- It is read on the full encoding, at the first sparse-attention layer
+  (`--qsa-layer`).
+- It is computed from the question tokens' indexer scores, which decide
+  which key blocks Qwen4's sparse attention reads.
+
+The analysis reports `attention_vs_random`: the Delta-SI of attention boxes
+minus their size-matched random boxes, per image. This is the white-box
+counterpart of `clue_vs_random`.
 
 Every condition records `n_image_tokens`. A row is marked invalid when a crop
 adds no image tokens, for example when a processor drops the second image.
@@ -71,6 +85,11 @@ python -m infozoom info-gain \
   --gt data/imageo/ground_truth.csv --image-dir data/imageo/images \
   --model "$QWEN4_PATH" --model-key qwen4 --max-memory-gpu 40GiB \
   --output data/experiments/imageo/info_gain/qwen4_clues --generate --steps 2 --limit 200
+
+# With white-box attention boxes (Qwen4's sparse attention; the cold start may pick them)
+python -m infozoom info-gain --samples data/train/viscot.jsonl \
+  --model "$QWEN4_PATH" --model-key qwen4 --max-memory-gpu 40GiB \
+  --attention-boxes --output data/experiments/info_gain/viscot_attn --generate --steps 2
 ```
 
 - **Clue boxes are optional.** Without `--clues` only grid crops are scored.
@@ -89,6 +108,8 @@ python -m infozoom info-gain \
 - **Cost.** Defaults: 3×3 grid, 2 random boxes per clue, 4–6 clues. That is
   about 25 teacher-forced passes per image, 15 more per extra greedy step, and
   5 short generations with `--generate`. Each crop pass encodes two images.
+  `--attention-boxes` adds one prefix pass to the first sparse-attention
+  layer, plus up to 2 boxes with their random matches: 6 more crop passes.
 - **Gemma 4.** It is served through the same adapter. `INFOZOOM_GEMMA4_IMAGE_TOKEN_BUDGET`
   applies to every image.
 
@@ -172,8 +193,16 @@ facts about it:
   are slow in transformers.
 - **PLE.** `ple_layer_ids` (1-based, linear-attention layers only) adds hashed
   n-gram embedding lookups (`ngram_vocab_size_base` rows per part) with a
-  short convolution. These lookup tables are the natural parameters to freeze
-  or offload. The default config has none; the checkpoint decides.
+  short convolution. These lookup tables are frozen (never LoRA targets).
+  `--ple-offload` (all model commands, and `info-gain`) keeps them in CPU
+  memory:
+  - the lookups run there, and the rest of the model is placed on the GPUs;
+  - on a tiny checkpoint the outputs are identical, and LoRA gradients still
+    flow.
+
+  The default config has none; the checkpoint decides. Each table has about
+  `ngram_vocab_size_base x ple_embed_dim` entries (4e10 with the defaults),
+  so check the probe's PLE report first.
 - **MoE.** The default config has 512 experts and 10 active per token.
 - **Loader.** `AutoModelForImageTextToText` maps `qwen4_exp` to
   `Qwen4ExpForConditionalGeneration`, which matches the adapter spec, provided

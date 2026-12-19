@@ -113,6 +113,50 @@ def build_sft_rows(
     return out, dict(counts)
 
 
+def box_sft_rows(
+    samples: Iterable[Any],
+    *,
+    max_zooms: int = 3,
+    pad: float = 0.1,
+) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
+    """Baseline cold start from annotated evidence boxes (no Delta-SI).
+
+    One zoom on the box enclosing a sample's ``target_boxes``, padded by
+    ``pad`` of its size on each side, then the gold answer: the supervised
+    "look here" signal of Visual-CoT-style training.  Samples without boxes
+    are skipped.
+    """
+    from infozoom.tasks import as_task
+
+    out: List[Dict[str, Any]] = []
+    counts: Counter = Counter()
+    for sample in samples:
+        boxes = getattr(sample, "target_boxes", None) or []
+        if not boxes:
+            counts["skip_no_box"] += 1
+            continue
+        x1, y1 = min(b[0] for b in boxes), min(b[1] for b in boxes)
+        x2, y2 = max(b[2] for b in boxes), max(b[3] for b in boxes)
+        dx, dy = (x2 - x1) * pad, (y2 - y1) * pad
+        box = [round(min(max(v, 0.0), 1.0), 2) for v in (x1 - dx, y1 - dy, x2 + dx, y2 + dy)]
+        if box[2] <= box[0] or box[3] <= box[1]:
+            counts["skip_degenerate_box"] += 1
+            continue
+        task = as_task(sample)
+        counts["box"] += 1
+        out.append({
+            "image_id": sample.image_id,
+            "image_path": sample.image_path,
+            "gold": sample.gold,
+            "task": task.to_dict() if task.answer_type != "country" else None,
+            "kind": "box",
+            "max_zooms": int(max_zooms),
+            "actions": [{"type": "zoom", "box": box, "answer": ""},
+                        {"type": "answer", "box": None, "answer": task.gold}],
+        })
+    return out, dict(counts)
+
+
 def row_actions(row: Dict[str, Any]) -> List[Tuple[str, Optional[Tuple[float, ...]], str]]:
     return [
         (a["type"], tuple(a["box"]) if a.get("box") else None, a.get("answer", ""))

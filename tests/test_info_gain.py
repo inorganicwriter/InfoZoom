@@ -492,3 +492,19 @@ def test_info_gain_cli_without_predictions_scores_grid_only(tmp_path, monkeypatc
     assert report["clue_vs_random"]["n_images"] == 0
     assert report["zoom_gain"]["accuracy"]["top"]["accuracy"] == 1.0
     assert "self_reported" not in rows[0]["generation"]
+
+
+def test_attention_boxes_cover_the_attention_peak():
+    from infozoom.info_gain import attention_boxes, build_candidates
+
+    prior = np.full((6, 6), 0.01)
+    prior[4, 1] = prior[5, 0] = 1.0
+    prior = prior / prior.sum()
+    boxes = attention_boxes(prior.ravel(), 6, 6, sides=(1 / 3, 1 / 2))
+    assert boxes[0] == (0.0, pytest.approx(0.6667, abs=1e-4), pytest.approx(0.3333, abs=1e-4), 1.0)
+    assert boxes[1] == (0.0, 0.5, 0.5, 1.0)
+    # Equal sides give one box only.
+    assert len(attention_boxes(prior.ravel(), 6, 6, sides=(0.5, 0.5))) == 1
+    candidates = build_candidates([], grid=0, random_per_clue=1, attention=boxes, seed=0)
+    assert [c.source for c in candidates] == ["attention", "random", "attention", "random"]
+    assert candidates[1].matched_to == "attn1" and candidates[0].raw_box == boxes[0]

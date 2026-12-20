@@ -56,8 +56,8 @@ and attention reads only the top blocks. A photo token's prior is:
 2. normalised per query;
 3. averaged over the question tokens.
 
-The pass stops at that layer, before the indexer's slow per-query loop. Its
-vectorised scores pick exactly the blocks the indexer itself selects, for
+The pass stops at that layer and scores the blocks itself, without running
+the indexer's mask. Its vectorised scores pick exactly the blocks the indexer itself selects, for
 every query (unit test on a tiny checkpoint).
 
 - **`--merge-mode qsa`** ranks windows by the prior alone (training-free).

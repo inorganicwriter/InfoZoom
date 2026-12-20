@@ -231,9 +231,10 @@ python -m infozoom pareto --output data/experiments/zoom/pareto \
   Nothing has been trained on the real Qwen4-35B-A3B.
 - **Throughput.**
   - By default rollouts use HF `generate`, one episode at a time.
-  - In the transformers `qwen4_exp` code the sparse-attention indexer loops
-    over queries in Python ([INFO_GAIN.md](INFO_GAIN.md) §5). Qwen4 rollouts
-    in transformers are therefore slow.
+  - The transformers `qwen4_exp` sparse-attention indexer loops over queries
+    in Python. InfoZoom replaces it with a batched indexer by default (same
+    masks; [INFO_GAIN.md](INFO_GAIN.md) §5), so this loop no longer dominates
+    long prefills. Its speed on the real checkpoint is not measured yet.
   - `--rollout-engine vllm` samples all episodes of a step concurrently on a
     vLLM server and hot-loads the LoRA ([SERVER.md](SERVER.md)). It is tested
     against a fake server only, and it cannot be combined with

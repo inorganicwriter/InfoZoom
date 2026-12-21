@@ -20,8 +20,9 @@ first):
   stay frozen.
 - **Attention backend.** The sparse attention supports only `eager` and
   `sdpa`. Training uses `sdpa`; white-box extraction uses `eager`.
-- **Memory.** About 70 GB of bf16 weights plus activations. Use
-  `--max-memory-gpu` to spread the model over all visible GPUs. Gradient
+- **Memory.** About 71 GB of bf16 weights on the GPUs plus activations, and a
+  41 GB PLE table in CPU memory. Always pass `--ple-offload`, and use
+  `--max-memory-gpu` to spread the rest over all visible GPUs. Gradient
   checkpointing is on.
 - **Use Qwen4's own step-1 rows.** The cold-start rows must come from Qwen4's
   own `info-gain` run. "The photo alone is answered correctly" and "the top
@@ -231,10 +232,7 @@ python -m infozoom pareto --output data/experiments/zoom/pareto \
   Nothing has been trained on the real Qwen4-35B-A3B.
 - **Throughput.**
   - By default rollouts use HF `generate`, one episode at a time.
-  - The transformers `qwen4_exp` sparse-attention indexer loops over queries
-    in Python. InfoZoom replaces it with a batched indexer by default (same
-    masks; [INFO_GAIN.md](INFO_GAIN.md) §5), so this loop no longer dominates
-    long prefills. Its speed on the real checkpoint is not measured yet.
+    Its speed on the real checkpoint is not measured yet.
   - `--rollout-engine vllm` samples all episodes of a step concurrently on a
     vLLM server and hot-loads the LoRA ([SERVER.md](SERVER.md)). It is tested
     against a fake server only, and it cannot be combined with

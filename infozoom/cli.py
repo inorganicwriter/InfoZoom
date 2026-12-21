@@ -71,7 +71,6 @@ def _policy(args, *, train: bool) -> Any:
         check_supported(key)  # before any weights load
     adapter = ModelAdapter(key, model_path=args.model)
     adapter.ple_offload = bool(getattr(args, "ple_offload", False))
-    adapter.exact_indexer = bool(getattr(args, "exact_indexer", False))
     if args.max_memory_gpu:
         adapter.max_memory = _visible_gpu_max_memory(args.max_memory_gpu)
     policy = HFPolicy(
@@ -155,9 +154,8 @@ def _manifest(args, output: Path, command: str, policy: Any = None, **extra: Any
     compressor = getattr(adapter, "visual_compressor", None)
     if compressor is not None:
         extra = {**extra, "visual_merging": compressor.config()}
-    if getattr(adapter, "qsa_indexer", ""):
-        extra = {**extra, "qsa_indexer": adapter.qsa_indexer,
-                 "ple_offloaded_bytes": adapter.ple_offloaded_bytes}
+    if getattr(adapter, "key", None) == "qwen4":
+        extra = {**extra, "ple_offloaded_bytes": getattr(adapter, "ple_offloaded_bytes", 0)}
     write_run_manifest(
         output,
         command=f"zoom {command}",
@@ -317,7 +315,6 @@ def _frozen_adapter(args) -> Any:
         raise SystemExit(f"Could not resolve model key for {args.model}")
     adapter = ModelAdapter(key, model_path=args.model)
     adapter.ple_offload = bool(getattr(args, "ple_offload", False))
-    adapter.exact_indexer = bool(getattr(args, "exact_indexer", False))
     adapter.attn_implementation = args.attn_implementation
     if args.max_memory_gpu:
         adapter.max_memory = _visible_gpu_max_memory(args.max_memory_gpu)
@@ -408,8 +405,6 @@ def _model_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--max-memory-gpu", default=None, help="Per-visible-GPU memory budget, e.g. 40GiB")
     p.add_argument("--ple-offload", action="store_true",
                    help="Qwen4: keep the PLE n-gram embedding tables in CPU memory")
-    p.add_argument("--exact-indexer", action="store_true",
-                   help="Qwen4: the original per-query sparse-attention indexer loop (default: vectorised)")
     p.add_argument("--attn-implementation", default="sdpa", choices=["sdpa", "eager"])
     p.add_argument("--no-gradient-checkpointing", action="store_true")
     from infozoom.policy import DEFAULT_LORA_TARGETS

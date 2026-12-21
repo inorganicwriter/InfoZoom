@@ -1,11 +1,13 @@
 # Training on the Two Servers (4×L20 + 4×RTX 4090)
 
-Qwen4-35B-A3B is a mixture-of-experts model: about 3B parameters are active
-per token, but all 35B must be resident.
+Qwen4-35B-A3B is a mixture-of-experts model: only a few billion parameters are
+active per token, but all 35B must be on the GPUs. A further 20.5B parameters
+are a PLE lookup table (41 GB in bf16) that stays in CPU memory
+(`--ple-offload`).
 
 | Weights | Size | Fits on |
 | --- | --- | --- |
-| bf16 | ~70 GB | 4×L20 (4×48 GB); 4×4090 (4×24 GB) with little KV cache left |
+| bf16 | ~71 GB, plus 41 GB CPU memory | 4×L20 (4×48 GB); 4×4090 (4×24 GB) with little KV cache left |
 | FP8 | ~35 GB | 4×4090 with room for KV cache |
 
 One copy of the weights spans all four GPUs of either machine. Replicating
@@ -35,34 +37,16 @@ local tests on tiny checkpoints cannot. Keep the JSON outputs under
    ```
 
    - Check `sparse_attention` (indexer budget and compress ratio) and the
-     layer mix ([INFO_GAIN.md](INFO_GAIN.md) §5).
-   - Check `per_layer_embedding`: `ple_layer_ids`, `ngram_vocab_size_base`
-     and `ple_embed_dim`.
-2. **PLE offload decision.** The tables hold about
-   `ngram_vocab_size_base x ple_embed_dim` entries per PLE part.
-   - If they are larger than a few GB, add `--ple-offload` to every HF
-     command (`info-gain`, `sft`, `grpo`, `eval`, `router-distill`).
-   - The manifest of the first run records `ple_offloaded_bytes`; compare it
-     with the estimate.
-3. **QSA indexer timing and spot check** (one photo, any short question):
-
-   ```bash
-   python scripts/bench_qsa_indexer.py --model "$QWEN4_PATH" --image photo.jpg \
-     --max-memory-gpu 40GiB
-   ```
-
-   - It times one prefill with the transformers loop and with the batched
-     indexer, and exits 0 only when the log-probabilities are identical.
-   - If the indexer source does not match the checked version, it exits 1
-     with `unchecked transformers indexer source`. The batched indexer then
-     stays off (`qsa_indexer: original` in manifests), which is correct but
-     slow. Check that transformers is 5.16.1, or compare the new source
-     with `infozoom/qsa_fast.py` before raising `CHECKED_SOURCE_SHA1`.
-   - Use `--exact-indexer` on later runs only if this check fails.
-4. **vLLM probe** (section 1 below). It must pass before
+     layer mix against the values in [INFO_GAIN.md](INFO_GAIN.md) §5.
+   - `model_type` must be `qwen4_moe`.
+   - Every processor entry must have `within_image_budget: true`.
+2. **PLE offload.** Add `--ple-offload` to every HF command (`info-gain`,
+   `sft`, `grpo`, `eval`, `router-distill`, `router-eval`). The manifest of the
+   first run must record `ple_offloaded_bytes` of about 4.1e10.
+3. **vLLM probe** (section 1 below). It must pass before
    `--rollout-engine vllm`. If it cannot pass, train with
    `--rollout-engine hf`.
-5. **Full benchmark conversions** ([BENCHMARKS.md](BENCHMARKS.md)). Record
+4. **Full benchmark conversions** ([BENCHMARKS.md](BENCHMARKS.md)). Record
    `samples` and the drop counts that each converter prints. Expected sizes:
 
    | Task file | Rows | Note |
@@ -73,7 +57,7 @@ local tests on tiny checkpoints cannot. Keep the JSON outputs under
 
    A different count is either a different release or a converter problem.
    Find out which before evaluating.
-6. **Visual-CoT images.**
+5. **Visual-CoT images.**
    - Run `train-convert viscot` with every dataset you plan to use, once
      without `--min-scale`.
    - `no_image` must be 0, or the folders differ from the README
@@ -83,16 +67,18 @@ local tests on tiny checkpoints cannot. Keep the JSON outputs under
    - Then convert with `--exclude` (all four task files) and
      `--near-duplicate`. Record `benchmark_image` and
      `benchmark_near_duplicate`.
-7. **Gates** ([INFO_GAIN.md](INFO_GAIN.md) §4). Run `info-gain --clues` on
+6. **Gates** ([INFO_GAIN.md](INFO_GAIN.md) §4). Run `info-gain --clues` on
    200 images and check the three gates before step-2 training.
 
 ## 1. Check the server once
 
-On the 4090 machine (vLLM installed; the model at `$QWEN4_PATH`):
+On the 4090 machine (vLLM installed; the model at `$QWEN4_PATH`). vLLM 0.35.0
+needs Python 3.11 or later:
 
 ```bash
 export VLLM_ALLOW_RUNTIME_LORA_UPDATING=True
-vllm serve "$QWEN4_PATH" --served-model-name qwen4 \
+vllm serve "$QWEN4_PATH" --served-model-name qwen4 --trust-remote-code \
+  --hf-overrides '{"model_type": "qwen4_exp", "architectures": ["Qwen4ExpForConditionalGeneration"]}' \
   --tensor-parallel-size 4 --dtype bfloat16 \
   --enable-lora --max-lora-rank 16 --max-loras 2 \
   --limit-mm-per-prompt '{"image": 4}' --max-model-len 16384 \
@@ -100,6 +86,15 @@ vllm serve "$QWEN4_PATH" --served-model-name qwen4 \
   --host 0.0.0.0 --port 8000
 ```
 
+- **`--hf-overrides`** is needed because vLLM 0.35.0 registers `Qwen4Exp*` but
+  not `Qwen4Moe*`. The two share the config fields and the layer structure in
+  transformers, and vLLM's `Qwen4Exp` implementation accepts
+  `indexed_attention` and LoRA. This is read from the source and has not been
+  run on the real weights. If loading fails, use `--rollout-engine hf`; drop the
+  override once vLLM registers the class.
+- **PLE table.** vLLM keeps it in CPU memory by default, so the 4090 machine
+  needs 41 GB of free RAM for it.
+- **`--trust-remote-code`** loads the checkpoint's own tokenizer.
 - **`--max-loras 2`** keeps the newest adapter and the one before it
   loaded.
 - **`--max-lora-rank`** must be at least `grpo --lora-rank`.
@@ -135,7 +130,7 @@ It prints a JSON report and exits 0 only when every check passes:
 
 Unknowns the probe settles:
 
-- whether the installed vLLM supports `qwen4_exp`;
+- whether vLLM loads the real checkpoint with the override above;
 - whether it accepts LoRA on the linear-attention projections;
 - whether it honours `mm_processor_kwargs` for the image budget. If it does
   not, `prompt_tokens_match` fails; start the server with
@@ -201,9 +196,8 @@ Each step's `train_log.jsonl` line adds:
   `info-gain` shards and `eval` runs) can use the 4090 machine whenever the
   vLLM server is not running. In bf16 a single job needs all four 4090s
   (`--max-memory-gpu 22GiB`).
-- **PLE tables.** If the probe reports large PLE n-gram tables, add
-  `--ple-offload` to the HF commands. The tables then stay in CPU memory
-  and do not count against the GPU budget above.
+- **PLE table.** Add `--ple-offload` to every HF command. The table then stays
+  in CPU memory and does not count against the GPU budget above.
 
 ## 4. Status
 

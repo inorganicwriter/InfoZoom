@@ -57,7 +57,10 @@ MODEL_SPECS: Dict[str, Dict[str, Any]] = {
         "family": "Qwen",
         "architecture": "linear_sparse_moe_hybrid",
         "loader": "AutoModelForImageTextToText",
+        # The model class (qwen4_moe) is in transformers; only the processor
+        # and tokenizer classes ship with the checkpoint.
         "trust_remote_code": False,
+        "processor_trust_remote_code": True,
         "image_token_budget": 560,
     },
     "muse": {
@@ -194,10 +197,6 @@ class ModelAdapter:
     # there); see :func:`ple_offload_device_map`.
     ple_offload: bool = field(init=False, default=False)
     ple_offloaded_bytes: int = field(init=False, default=0)
-    # Qwen4: the original per-query QSA indexer loop instead of the
-    # vectorised forward of ``infozoom.qsa_fast`` (same masks).
-    exact_indexer: bool = field(init=False, default=False)
-    qsa_indexer: str = field(init=False, default="")
 
     def __post_init__(self) -> None:
         if self.key not in MODEL_SPECS:
@@ -290,7 +289,11 @@ class ModelAdapter:
             self.tokenizer = tokenizer
             self.image_token_budget_source = "processor.image_seq_length"
         else:
-            self.processor = AutoProcessor.from_pretrained(self.load_target)
+            extra = (
+                {"trust_remote_code": True}
+                if self.spec.get("processor_trust_remote_code") else {}
+            )
+            self.processor = AutoProcessor.from_pretrained(self.load_target, **extra)
             self.tokenizer = getattr(self.processor, "tokenizer", self.processor)
         return self.processor
 
@@ -336,17 +339,10 @@ class ModelAdapter:
         }
         if max_memory:
             kwargs["max_memory"] = max_memory
-        if self.key == "qwen4":
-            from infozoom import qsa_fast
-
-            if self.exact_indexer:
-                qsa_fast.uninstall()
-            fast = not self.exact_indexer and qsa_fast.install()
-            self.qsa_indexer = "vectorized" if fast else "original"
         tables: List[str] = []
         if self.ple_offload:
             if self.key != "qwen4":
-                raise ValueError("--ple-offload applies to Qwen4 (qwen4_exp) only")
+                raise ValueError("--ple-offload applies to Qwen4 only")
             kwargs["device_map"], tables = ple_offload_device_map(
                 loader, self.load_target, dtype=dtype_value, max_memory=max_memory,
                 trust_remote_code=bool(self.spec["trust_remote_code"]),
@@ -491,8 +487,34 @@ class ModelAdapter:
                 )
                 continue
             self.image_token_budget_source = label
+            return self._with_mm_token_types(inputs)
+        return self._with_mm_token_types(
+            dict(call_processor(self.processor, templated=True, **base))
+        )
+
+    def _with_mm_token_types(self, inputs: Dict[str, Any]) -> Dict[str, Any]:
+        """Add ``mm_token_type_ids`` (1 = image token) when Qwen4's processor omits it.
+
+        transformers' Qwen4 needs it to compute M-RoPE positions and refuses
+        image inputs without it; a processor shipped with the checkpoint need
+        not return it.
+        """
+        if (
+            self.key != "qwen4"
+            or inputs.get("image_grid_thw") is None
+            or inputs.get("mm_token_type_ids") is not None
+        ):
             return inputs
-        return dict(call_processor(self.processor, templated=True, **base))
+        token_id = getattr(self.processor, "image_token_id", None)
+        if token_id is None:
+            token_id = getattr(self.tokenizer, "image_token_id", None)
+        if token_id is None:
+            token_id = self.tokenizer.convert_tokens_to_ids("<|image_pad|>")
+        mask = inputs["input_ids"] == int(token_id)
+        if not bool(mask.any()):
+            raise ValueError(f"no image token (id {token_id}) in the Qwen4 prompt")
+        inputs["mm_token_type_ids"] = mask.long() if hasattr(mask, "long") else mask.astype(np.int64)
+        return inputs
 
     def image_token_indices(self, inputs: Dict[str, Any]) -> np.ndarray:
         """Return exact 1D indices of all image tokens in ``inputs['input_ids']``."""
@@ -1031,23 +1053,24 @@ def ple_offload_device_map(
     """A GPU device map with Qwen4's PLE n-gram embedding tables on the CPU.
 
     The tables are hashed n-gram lookups: few rows are read per token, so a
-    lookup in CPU memory is cheap, while the tables themselves can be as
-    large as the rest of the model.  The other modules are placed over the
-    GPUs as ``device_map="auto"`` would, without counting the tables.
+    lookup in CPU memory is cheap, while the table of Qwen4-35B-A3B is about
+    41 GB in bf16, against 71 GB for the rest of the model.  The other modules
+    are placed over the GPUs without counting the tables.
     """
     import torch
-    from accelerate import infer_auto_device_map, init_empty_weights
+    from accelerate import infer_auto_device_map
     from transformers import AutoConfig
 
     config = AutoConfig.from_pretrained(target, trust_remote_code=trust_remote_code)
-    with init_empty_weights():
+    # Not accelerate's init_empty_weights: it allocates each tensor in RAM first.
+    with torch.device("meta"):
         meta = loader.from_config(config, trust_remote_code=trust_remote_code)
     tables = [name for name, _ in meta.named_modules() if name.endswith(PLE_TABLE_SUFFIX)]
     if not tables:
         raise ValueError("--ple-offload: the model has no PLE n-gram embedding tables")
     for name in tables:
         parent, _, child = name.rpartition(".")
-        with init_empty_weights():
+        with torch.device("meta"):
             setattr(meta.get_submodule(parent), child, torch.nn.Embedding(1, 1))
     device_map = dict(infer_auto_device_map(
         meta, max_memory=max_memory, dtype=dtype,

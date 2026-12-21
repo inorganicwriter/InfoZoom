@@ -11,8 +11,7 @@ runs:
 * a merged window becomes one token (mean of its features) at the position of
   its top-left token;
 * per-layer-embedding (PLE) ids follow the kept tokens;
-* the plain (text) position row is ``0..L'-1``, so the causal mask is built on
-  the shortened sequence.
+* the causal mask and the sparse-attention indexer see the shortened sequence.
 
 Windows are ranked by one of four scores (``mode``):
 
@@ -30,7 +29,7 @@ Windows are ranked by one of four scores (``mode``):
   of ``indexer_compress_ratio`` keys for every query and attends only to the
   top-scoring blocks.  A photo token's prior is the indexer score of its
   block, normalised per query and averaged over the question tokens.  The
-  ranking pass stops at that layer, before the indexer's per-query loop.
+  ranking pass stops at that layer, before the indexer runs.
   With ``mode="router"`` and ``prior_weight > 0`` the router's logit is
   shifted by ``prior_weight * log(n * prior)``: the learned density is
   combined with where the model's sparse attention would read.
@@ -44,7 +43,7 @@ The weights are untouched: with ``keep_ratio = 1`` the logits equal those of
 the unmodified forward pass.  Generation runs a KV-cached decode loop on the
 shortened sequence.
 
-Supported: Qwen4 (``qwen4_exp``) only, the architecture on which this path
+Supported: Qwen4 (``qwen4_moe``) only, the architecture on which this path
 was checked against the model's own forward.  It bypasses that forward, so on
 another model anything else the forward does (DeepStack injection into later
 layers, other position handling) would be skipped silently.
@@ -67,7 +66,7 @@ MODES = ("router", "random", "fastv", "visionzip", "qsa")
 # Model keys / HF model types on which the merged forward equals the native
 # one at keep_ratio 1 (tests/test_router.py).
 SUPPORTED_MODEL_KEYS = ("qwen4",)
-SUPPORTED_MODEL_TYPES = ("qwen4_exp",)
+SUPPORTED_MODEL_TYPES = ("qwen4_moe",)
 
 
 def check_supported(model_key: Optional[str]) -> None:
@@ -234,7 +233,7 @@ class VisualCompressor:
         embeds[0, positions] = feats
         pos = core.compute_3d_position_ids(
             input_ids=ids, inputs_embeds=embeds, image_grid_thw=inputs.get("image_grid_thw"),
-            attention_mask=inputs.get("attention_mask"), past_key_values=None,
+            attention_mask=inputs.get("attention_mask"),
             mm_token_type_ids=inputs.get("mm_token_type_ids"),
         )
         if pos is None:
@@ -357,7 +356,7 @@ class VisualCompressor:
         """The sparse-attention layer whose indexer gives the prior."""
         _, core = self._parts()
         types = list(getattr(core.language_model.config, "layer_types", None) or [])
-        sparse = [i for i, t in enumerate(types) if t == "qwen_sparse_attention"]
+        sparse = [i for i, t in enumerate(types) if t == "indexed_attention"]
         if not sparse:
             raise NotImplementedError("the language model has no sparse-attention (QSA) layer")
         if self.qsa_layer is None:
@@ -377,11 +376,11 @@ class VisualCompressor:
         class _Stop(Exception):
             pass
 
-        def pre_hook(module, args):
-            captured["hidden"], captured["rope"] = args[0], args[1]
+        def pre_hook(module, args, kwargs):
+            captured["hidden"], captured["rope"] = kwargs["hidden_states"], kwargs["position_embeddings"]
             raise _Stop
 
-        handle = indexer.register_forward_pre_hook(pre_hook)
+        handle = indexer.register_forward_pre_hook(pre_hook, with_kwargs=True)
         try:
             with torch.no_grad():
                 try:
@@ -460,7 +459,7 @@ class VisualCompressor:
         mask = torch.ones((1, start + length), dtype=torch.long, device=embeds.device)
         return core.language_model(
             input_ids=None, inputs_embeds=embeds, position_ids=position_ids,
-            attention_mask=mask, past_key_values=cache, use_cache=use_cache,
+            attention_mask=mask, cache=cache, use_cache=use_cache,
             ple_input_ids=ple.to(embeds.device),
         )
 
@@ -506,7 +505,7 @@ class VisualCompressor:
             prep = self.prepare(inputs)
             result = self._run(prep.inputs_embeds, prep.position_ids, prep.ple_input_ids,
                                start=0, use_cache=True)
-            cache = result.past_key_values
+            cache = result.cache
             length = int(prep.inputs_embeds.shape[1])
             hidden = result.last_hidden_state[:, -1]
             position = prep.next_position
@@ -522,7 +521,7 @@ class VisualCompressor:
                 embeds = core.get_input_embeddings()(tok).to(prep.inputs_embeds.dtype)
                 pos3 = torch.full((3, 1, 1), position, dtype=torch.long, device=tok.device)
                 result = self._run(embeds, pos3, tok, start=length, cache=cache, use_cache=True)
-                cache = result.past_key_values
+                cache = result.cache
                 hidden = result.last_hidden_state[:, -1]
                 length += 1
                 position += 1
@@ -534,10 +533,10 @@ def qsa_block_scores(indexer: Any, hidden: Any, rope: Any) -> Any:
     """Every query's score for every key block, as Qwen4's QSA indexer computes it.
 
     ``(seq, n_blocks)``; blocks a query cannot fully see are ``-inf``.
-    Vectorises the indexer's per-query loop for one unpadded sequence
-    (batch size 1): blocks are consecutive positions, as the causal mask
-    makes them.  The indexer then attends to each query's top
-    ``indexer_budget / compress_ratio`` blocks.
+    For one unpadded sequence (batch size 1), where blocks are consecutive
+    positions.  The indexer attends to each query's top
+    ``indexer_budget / compress_ratio`` blocks but returns only their
+    indices, so the scores are recomputed here.
     """
     import sys
 

@@ -98,8 +98,9 @@ python -m infozoom info-gain --samples data/train/viscot.jsonl \
   `--clues` with the model's own reported regions: a JSONL file with one row
   per image, `{"image_id": ..., "clues": [{"clue_id": ..., "bbox": [x1, y1, x2, y2], "si": ...}]}`,
   boxes in normalised coordinates and `si` the self-reported importance.
-- **Memory.** Qwen4-35B-A3B in bf16 is about 70 GB of weights. Spread it over
-  the visible GPUs with `--max-memory-gpu`.
+- **Memory.** Qwen4-35B-A3B in bf16 is about 71 GB of weights on the GPUs plus
+  a 41 GB PLE table. Always pass `--ple-offload`, which keeps the table in CPU
+  memory, and spread the rest with `--max-memory-gpu`.
 
 - **Resumable.** `info_gain.jsonl` gets one row per image, and images already
   in it are skipped.
@@ -160,8 +161,8 @@ only. The InfoZoom paper uses the three gates.
 
 ## 5. Qwen4 architecture probe
 
-Qwen4 has not been probed on a real checkpoint yet. Before any Qwen4
-run:
+The real checkpoint was probed on 2026-12-20 with the processor skipped. Rerun
+the probe with the processor before the first Qwen4 run:
 
 ```bash
 python scripts/probe_model_architecture.py --model-key qwen4 --instantiate \
@@ -180,62 +181,42 @@ python scripts/probe_model_architecture.py --model-key qwen4 --instantiate \
   - prompt and image token counts for one and for two images;
   - the attention module the white-box hook would capture.
 
-What the installed transformers (5.16) source shows for the `qwen4_exp`
-family. These are checks to run against the real checkpoint config, not
-facts about it:
+### Real checkpoint
 
-- **Layer mix.** Layers are `linear_attention` (Gated DeltaNet, no attention
-  matrix) or `qwen_sparse_attention`. The default config has 30 linear and 10
-  sparse layers. The white-box hook can only capture sparse layers, so the
-  "last text-attention layer" is the last sparse layer.
+| Item | Value |
+| --- | --- |
+| `model_type` / class | `qwen4_moe` / `Qwen4MoeForConditionalGeneration` |
+| Layers | 40: 30 `linear_attention` (Gated DeltaNet, no attention matrix), 10 `indexed_attention` (3, 7, ..., 39) |
+| Indexer | budget 2048, compress ratio 4, 4 heads of dimension 128 |
+| PLE | `ple_layer_ids=[2]`, 3-grams, `ngram_vocab_size_base=10,000,000` |
+| MoE | 256 experts, 8 active per token |
+| Parameters | 55.96B in total: experts 32.2B, PLE table 20.5B, vision 0.45B |
+
 - **Sparse attention (QSA).** An indexer selects
   `indexer_budget / indexer_compress_ratio` key blocks per query, plus the
-  incomplete tail block. Sequences shorter than `indexer_budget +
-  indexer_compress_ratio` keep every block, so attention is dense there.
-  Longer ones give block-sparse attention maps with zero attention outside the
-  selected blocks. The transformers indexer loops over queries in Python, so
-  long prefills are slow. InfoZoom replaces its forward with a batched one
-  (`infozoom/qsa_fast.py`), which is on by default and records itself as
-  `qsa_indexer` in run manifests:
-  - it pools the key blocks once and scores all queries together;
-  - its key-block selection, and therefore the attention mask, is that of
-    the loop. Queries whose k-th and (k+1)-th block scores are within 1e-4
-    are re-scored exactly as the loop does, so batched rounding cannot
-    swap blocks;
-  - padded or non-causal masks and single-token decoding use the loop;
-  - it installs only when the indexer source hash matches the checked
-    transformers 5.16.1 source; otherwise the original runs (`qsa_indexer:
-    original`);
-  - `--exact-indexer` (all model commands, and `info-gain`) keeps the
-    original;
-  - on the tiny checkpoint a 2,000-token prefill took 7.3 s with the loop
-    and 0.17 s batched, with identical outputs.
-    `scripts/bench_qsa_indexer.py` times both on the real checkpoint.
-- **PLE.** `ple_layer_ids` (1-based, linear-attention layers only) adds hashed
-  n-gram embedding lookups (`ngram_vocab_size_base` rows per part) with a
-  short convolution. These lookup tables are frozen (never LoRA targets).
-  `--ple-offload` (all model commands, and `info-gain`) keeps them in CPU
-  memory:
-  - the lookups run there, and the rest of the model is placed on the GPUs;
-  - on a tiny checkpoint the outputs are identical, and LoRA gradients still
-    flow.
+  incomplete tail block. Sequences shorter than budget + ratio (2052 tokens
+  here) keep every block, so attention is dense there. Longer ones attend only
+  to the selected blocks. `indexed_attention` was named
+  `qwen_sparse_attention` before transformers 5.18.
+- **PLE.** Hashed n-gram embedding lookups with a short convolution, on one
+  linear-attention layer. The table is frozen (never a LoRA target).
+  `--ple-offload` (all model commands, and `info-gain`) keeps it in CPU
+  memory, where the lookups run; the rest of the model is placed on the GPUs.
+  It is required for this checkpoint: `device_map="auto"` puts the table on a
+  GPU, or offloads most of the decoder, on 40 to 44 GiB cards. On a tiny
+  checkpoint the outputs are identical and LoRA gradients still flow.
+- **Loader.** `AutoModelForImageTextToText` maps `qwen4_moe` to the library's
+  class (transformers 5.27.1, Python 3.11 or later).
+- **Processor.** The checkpoint ships its own `Qwen4VLProcessor` and
+  `Qwen4Tokenizer`, which import `tiktoken` and `xgrammar`. The adapter sets
+  `trust_remote_code` for the processor only, sends the Qwen pixel budget
+  (`min_pixels`/`max_pixels`) with thinking disabled, and derives
+  `mm_token_type_ids` from the image tokens if the processor omits them.
 
-  The default config has none; the checkpoint decides. Each table has about
-  `ngram_vocab_size_base x ple_embed_dim` entries (4e10 with the defaults),
-  so check the probe's PLE report first.
-- **MoE.** The default config has 512 experts and 10 active per token.
-- **Loader.** `AutoModelForImageTextToText` maps `qwen4_exp` to
-  `Qwen4ExpForConditionalGeneration`, which matches the adapter spec, provided
-  the checkpoint's `model_type` is `qwen4_exp`.
-- **Processor.** transformers has no `qwen4_exp` processor class; the
-  checkpoint's processor config decides. The model takes the same inputs as
-  Qwen3-VL (`pixel_values`, `image_grid_thw`, `mm_token_type_ids`), and
-  InfoZoom sends the Qwen pixel budget (`min_pixels`/`max_pixels`) with thinking
-  disabled.
-
-A random tiny `qwen4_exp` checkpoint (2 linear + 2 sparse-attention layers,
-MoE, one PLE layer, a 64-token indexer budget so the sparse path runs) went
-through the `qwen4` adapter end to end:
+A random tiny `qwen4_moe` checkpoint (2 linear + 2 indexed-attention layers,
+MoE, one PLE layer, a 32-token indexer budget so the sparse path runs) went
+through the `qwen4` adapter. On an earlier `qwen4_exp` version of that
+checkpoint, these also ran end to end:
 
 - `info-gain` with clue, grid and random crops, greedy marginal steps,
   generation and dH, all valid;

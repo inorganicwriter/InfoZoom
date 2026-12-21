@@ -7,7 +7,7 @@ name = "infozoom"
 version = "0.1.0"
 description = "InfoZoom: information-gain guided zoom-in post-training for multimodal LLMs"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 authors = [{ name = "InfoZoom Authors" }]
 keywords = ["MLLM", "post-training", "GRPO", "information gain", "visual tokens"]
 dependencies = [
@@ -15,12 +15,17 @@ dependencies = [
     "Pillow>=10.0.0,<12",
     "torch>=2.6,<3",
     "torchvision>=0.21,<1",
-    "transformers>=5.14,<6",
+    "transformers>=5.27.1,<6",
     "accelerate>=1.0,<2",
     "peft>=0.13,<1",
 ]
 
 [project.optional-dependencies]
+# Imported by the processor code that ships with the Qwen4 checkpoint.
+qwen4 = [
+    "tiktoken",
+    "xgrammar",
+]
 analysis = [
     "scipy>=1.11,<2",
     "statsmodels>=0.14,<1",
@@ -50,7 +55,7 @@ python_files = ["test_*.py"]
 addopts = ["-ra", "--strict-markers", "--strict-config"]
 
 [tool.ruff]
-target-version = "py310"
+target-version = "py311"
 line-length = 100
 
 [tool.ruff.lint]

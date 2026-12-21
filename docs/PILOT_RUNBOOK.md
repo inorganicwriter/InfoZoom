@@ -1,6 +1,6 @@
 # 服务器试点运行步骤（InfoZoom）
 
-更新于 2026-12-19，对应 `main` 上的提交 "feat: batched QSA indexer, near-duplicate exclusion, image-scale filter"。
+更新于 2026-12-20，对应 `main` 上的提交 "feat: port to the released qwen4_moe checkpoint"。
 
 试点用真实的 Qwen4-35B-A3B 把整条流水线各跑一小段：
 
@@ -9,7 +9,7 @@
 试点有三个目的：
 
 1. 确认每一步在真实权重上能跑通、产物有效；本地只在随机小模型上测过。
-2. 定下后续所有运行共用的参数：`--ple-offload`、`--max-memory-gpu`、`--min-scale`，以及 vLLM 能否承担采样。
+2. 定下后续所有运行共用的参数：`--max-memory-gpu`、`--min-scale`，以及 vLLM 能否承担采样。
 3. 记录每一步的耗时和显存，用来估算全量运行。
 
 试点结果**不用于分析**，也不做方法选择。全部通过后，再按 [ZOOM_TRAINING.md](ZOOM_TRAINING.md) 和 [ROUTER_DISTILL.md](ROUTER_DISTILL.md) 跑全量。
@@ -33,14 +33,15 @@
 cd /home/nas/lsr
 git clone https://github.com/inorganicwriter/InfoZoom.git   # 已有就 cd InfoZoom && git pull
 cd InfoZoom
-git log --oneline | grep 'batched QSA indexer'                # 必须有输出
-pip install -e ".[analysis,dev]"
+git log --oneline | grep 'port to the released qwen4_moe'     # 必须有输出
+pip install -e ".[analysis,dev,qwen4]"
 python -c "import transformers; print(transformers.__version__)"
 python -m pytest -q                                           # 约 1 分钟，应全部通过
 ```
 
-- transformers 必须满足 `>=5.14,<6`。
-- 版本是 **5.16.1** 时，加速版 QSA indexer 才会启用；其他版本自动退回原实现，结果正确但慢（见 1.3）。
+- 需要 Python ≥ 3.11 和 transformers ≥ 5.27.1，更早的版本不认识 `qwen4_moe`。
+- 测试应没有因缺少 `transformers.models.qwen4_moe` 而跳过的项目。
+- 权重自带处理器和分词器代码，InfoZoom 只对这部分打开 `trust_remote_code`。运行前先看一遍模型目录里的 `*.py`。
 - 建议给 InfoZoom 单独建一个环境，不和 GLARE 或 vLLM 的环境混用，免得升级一边破坏另一边。
 
 ### 0.2 公共变量
@@ -51,12 +52,13 @@ python -m pytest -q                                           # 约 1 分钟，�
 cd /home/nas/lsr/InfoZoom
 export QWEN4_PATH=/home/nas/lsr/huggingface/Qwen/Qwen4-35B-A3B
 export CUDA_VISIBLE_DEVICES=0,1,2,3
-MODEL="--model $QWEN4_PATH --model-key qwen4 --max-memory-gpu 40GiB"
+export USE_HUB_KERNELS=0                          # 不让 transformers 在运行时下载未固定版本的加速代码
+MODEL="--model $QWEN4_PATH --model-key qwen4 --max-memory-gpu 40GiB --ple-offload"
 P=/home/nas/lsr/InfoZoom/data/experiments/pilot   # 绝对路径：LoRA 路径要原样发给 4090 上的 vLLM
 mkdir -p $P logs
 ```
 
-1.2 决定开启 PLE 卸载后，在 `MODEL` 末尾加上 `--ple-offload`，此后所有命令保持一致。
+`--ple-offload` 对这个权重是必需的：约 41 GB 的 PLE 表留在主机内存，其余约 71 GB 放在 GPU 上。漏掉它，大部分层可能被挤到 CPU。L20 需要至少 41 GB 空闲内存。
 
 ### 0.3 数据链接
 
@@ -95,37 +97,19 @@ nvidia-smi --query-gpu=timestamp,index,memory.used --format=csv -l 5 > logs/gpu_
 不读权重，不占显存。
 
 ```bash
-python scripts/probe_model_architecture.py --model-key qwen4 --instantiate \
+python scripts/probe_model_architecture.py --model-key qwen4 --model "$QWEN4_PATH" --instantiate \
   --output data/experiments/probes/qwen4_architecture.json
 ```
 
-报告里要看三处，记入第 11 节：
+GLARE 试点 0.2b 节跑的是同一个探测，跑过就把结果复制过来。对照下表，不符时先停下告知代码维护者：
 
-- `model_type` 应为 `qwen4_exp`，否则先停下告知代码维护者；
-- 线性注意力层和稀疏注意力层的分布，以及 `sparse_attention` 里的 `indexer_budget`、`indexer_compress_ratio`；
-- `per_layer_embedding` 里的 `ple_layer_ids`、`ngram_vocab_size_base`、`ple_embed_dim`。
-
-### 1.2 决定是否开启 PLE 卸载
-
-PLE 表约有 `ngram_vocab_size_base × ple_embed_dim` 个参数（每部分），bf16 下每个参数 2 字节。
-
-- `ple_layer_ids` 为空：不需要卸载。
-- 表总大小超过几 GB：在 `MODEL` 里加 `--ple-offload`。表留在 CPU 内存，其余部分分到 GPU。
-- 之后每次运行的 `run_manifest.json` 都会记录 `ple_offloaded_bytes`，第一次运行时和这里的估算对一下。
-
-### 1.3 QSA indexer 测速与核对
-
-```bash
-IMG=$(ls data/imageo/images/* | head -1)
-python scripts/bench_qsa_indexer.py --model "$QWEN4_PATH" --image "$IMG" --max-memory-gpu 40GiB \
-  2>&1 | tee logs/bench_qsa.log
-```
-
-| 结果 | 处理 |
+| 项目 | 要求 |
 | --- | --- |
-| 退出码 0，`logprobs_equal: true` | 通过。记下 `original_s`、`vectorized_s`、`speedup` |
-| `unchecked transformers indexer source` | transformers 版本不对。装 5.16.1 后重跑；暂时装不了就继续，后续运行会自动用原实现（manifest 里记为 `qsa_indexer: original`），只是慢 |
-| `logprobs_equal: false` | 停下，把日志发给代码维护者。后续所有命令都加 `--exact-indexer` |
+| `model_type` | `qwen4_moe` |
+| 层分布 | 30 层 `linear_attention`，10 层 `indexed_attention`（3、7、…、39） |
+| `indexer_budget` / `indexer_compress_ratio` | 2048 / 4 |
+| `bf16_gb_on_gpu` / `bf16_gb_ple_tables_in_ram` | 约 71 / 41 |
+| 处理器各项的 `within_image_budget` | `true` |
 
 ---
 
@@ -211,7 +195,7 @@ python -c "import json,sys; [print(json.loads(l)['image_id']) for l in open(sys.
 wc -l $P/clue_ids.txt
 ```
 
-GLARE 的 Qwen4 试点还没跑（`$G/results_qwen4.json` 不存在，例如 vLLM 暂不支持 Qwen4）时，跳过本节。4.1 去掉 `--clues`，改用 `--ids $P/split/train_ids.csv --limit 20`，这样只评网格候选。
+GLARE 的 Qwen4 试点还没跑（`$G/results_qwen4.json` 不存在，例如 SGLang 还没部署好）时，跳过本节。4.1 去掉 `--clues`，改用 `--ids $P/split/train_ids.csv --limit 20`，这样只评网格候选。
 
 ---
 
@@ -243,10 +227,10 @@ print(sys.argv[1], len(r), 'valid', sum(x['valid'] for x in r))" $P/info_gain_$d
   python scripts/analyze_info_gain.py --results $P/info_gain_$d/info_gain.jsonl \
     --output $P/info_gain_$d/summary.json
 done
-grep -h '"qsa_indexer"\|"ple_offloaded_bytes"' $P/info_gain_*/run_manifest.json
+grep -h '"ple_offloaded_bytes"' $P/info_gain_*/run_manifest.json
 ```
 
-- **通过标准：** 每张图都有一行，`valid` 至少占 90%；manifest 里 `qsa_indexer` 为 `vectorized`（1.3 失败时为 `original`）。
+- **通过标准：** 每张图都有一行，`valid` 至少占 90%；manifest 里 `ple_offloaded_bytes` 约为 4.1e10。
 - **无效行：** 看它的 `errors` 字段。
 - **门槛：** 20 张图不足以判断三道门槛，只确认 `summary.json` 能生成。
 - **耗时：** 记下每张图的平均耗时。
@@ -293,7 +277,8 @@ time python -m infozoom sft --samples data/train/imageo.jsonl data/train/viscot.
 
 ```bash
 export VLLM_ALLOW_RUNTIME_LORA_UPDATING=True
-vllm serve "$QWEN4_PATH" --served-model-name qwen4 \
+vllm serve "$QWEN4_PATH" --served-model-name qwen4 --trust-remote-code \
+  --hf-overrides '{"model_type": "qwen4_exp", "architectures": ["Qwen4ExpForConditionalGeneration"]}' \
   --tensor-parallel-size 4 --dtype bfloat16 \
   --enable-lora --max-lora-rank 16 --max-loras 2 \
   --limit-mm-per-prompt '{"image": 4}' --max-model-len 16384 \
@@ -304,7 +289,9 @@ vllm serve "$QWEN4_PATH" --served-model-name qwen4 \
 - 各参数的含义见 [SERVER.md](SERVER.md) 第 1 节。
 - KV cache 不够时改用 `--quantization fp8`。
 - NCCL 启动时卡住，就设置 `NCCL_P2P_DISABLE=1`。
-- 加载失败（不支持 `qwen4_exp`）：先升级 vLLM。升级前第 8.1 步改用 HF 采样，其余步骤照常。
+- vLLM 0.35.0 要求 Python ≥ 3.11，现有的 `vllm_env`（3.10）不能用，需要新建环境；4090 主机还要有 41 GB 空闲内存放 PLE 表。
+- vLLM 0.35.0 没有注册 `qwen4_moe`，`--hf-overrides` 让它按结构相同的 `qwen4_exp` 加载。这只在源码上核对过，没有在真实权重上跑过。
+- 加载失败时把日志发给代码维护者，第 8.1 步改用 HF 采样，其余步骤照常。
 
 ### 6.2 探测（L20）
 
@@ -430,8 +417,7 @@ python -m infozoom pareto --output $P/pareto \
 | --- | --- |
 | transformers / vLLM 版本 | |
 | `model_type`；线性/稀疏层数；`indexer_budget` | |
-| PLE 表大小；是否 `--ple-offload`；`ple_offloaded_bytes` | |
-| indexer：`original_s` / `vectorized_s` / `logprobs_equal` | |
+| `ple_offloaded_bytes`；主机内存峰值 | |
 | 基准条数（V\*、HR 4K/8K、InfoVQA） | |
 | Visual-CoT：`scale_*` 分布；选定 `--min-scale`；`benchmark_near_duplicate` | |
 | info-gain：每图耗时；`valid` 比例；峰值显存 | |

@@ -292,7 +292,7 @@ def test_evaluate_reports_gate_sweep_and_latency(tmp_path):
 
 def _tiny_qwen4(root):
     transformers = pytest.importorskip("transformers")
-    pytest.importorskip("transformers.models.qwen4_exp")
+    pytest.importorskip("transformers.models.qwen4_moe")
     tokenizers = pytest.importorskip("tokenizers")
     from tokenizers import decoders, models, pre_tokenizers, trainers
 
@@ -317,7 +317,7 @@ def _tiny_qwen4(root):
     transformers.Qwen3VLProcessor(image_processor=image_processor, tokenizer=fast,
                                   video_processor=video_processor, chat_template=template).save_pretrained(root)
     ids = {t: fast.convert_tokens_to_ids(t) for t in specials}
-    cfg = transformers.AutoConfig.for_model("qwen4_exp")
+    cfg = transformers.AutoConfig.for_model("qwen4_moe")
     cfg.image_token_id, cfg.video_token_id = ids["<|image_pad|>"], ids["<|video_pad|>"]
     cfg.vision_start_token_id, cfg.vision_end_token_id = ids["<|vision_start|>"], ids["<|vision_end|>"]
     text = cfg.text_config
@@ -331,7 +331,7 @@ def _tiny_qwen4(root):
         eos_token_id=ids["<|im_end|>"], pad_token_id=ids["<|endoftext|>"],
     ).items():
         setattr(text, key, value)
-    text.layer_types = ["linear_attention", "qwen_sparse_attention"] * 2
+    text.layer_types = ["linear_attention", "indexed_attention"] * 2
     if isinstance(getattr(text, "rope_parameters", None), dict) and "mrope_section" in text.rope_parameters:
         text.rope_parameters["mrope_section"] = [2, 3, 3]
     vision = cfg.vision_config
@@ -531,20 +531,23 @@ def test_qsa_prior_replicates_the_indexer_on_tiny_qwen4(tmp_path):
     target = adapter.tokenizer("<answer>France</answer>", add_special_tokens=False)["input_ids"]
     native = adapter.sequence_logprobs(inputs, target).float()
 
-    # The vectorised block scores give the indexer's own top-k blocks for every query.
+    # The block scores give the indexer's own top-k blocks for every query.
     indexer = adapter.model.model.language_model.layers[1].self_attn.indexer
     seen = {}
-    pre = indexer.register_forward_pre_hook(lambda m, a: seen.update(hidden=a[0], rope=a[1]))
-    post = indexer.register_forward_hook(lambda m, a, o: seen.update(mask=o))
+    pre = indexer.register_forward_pre_hook(
+        lambda m, a, k: seen.update(hidden=k["hidden_states"], rope=k["position_embeddings"]),
+        with_kwargs=True)
+    post = indexer.register_forward_hook(lambda m, a, o: seen.update(indices=o))
     with torch.no_grad():
         adapter.model(**adapter._to_device(dict(inputs), torch))
     pre.remove()
     post.remove()
     with torch.no_grad():
         scores = qsa_block_scores(indexer, seen["hidden"], seen["rope"])
-    mask = seen["mask"][0, 0]
-    selected = mask if mask.dtype == torch.bool else mask == 0
-    ratio, top = int(indexer.compress_ratio), int(indexer.block_topk)
+    # Selected key positions per query, padded with -1.
+    selected = [set(row) for row in seen["indices"][0].tolist()]
+    ratio = int(indexer.compress_ratio)
+    top = int(indexer.token_budget) // ratio
     n_blocks = scores.shape[1]
     assert n_blocks > top
     checked = 0
@@ -553,7 +556,7 @@ def test_qsa_prior_replicates_the_indexer_on_tiny_qwen4(tmp_path):
         if visible <= top:
             continue
         ours = set(scores[query].topk(top).indices.tolist())
-        theirs = {b for b in range(visible) if bool(selected[query, b * ratio])}
+        theirs = {b for b in range(visible) if b * ratio in selected[query]}
         assert ours == theirs, query
         checked += 1
     assert checked > 5

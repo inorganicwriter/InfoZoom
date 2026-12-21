@@ -37,7 +37,11 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from infozoom.adapter import MODEL_SPECS, ModelAdapter  # noqa: E402
+from infozoom.adapter import (  # noqa: E402
+    MODEL_SPECS,
+    PLE_TABLE_SUFFIX,
+    ModelAdapter,
+)
 
 PLE_PATTERN = re.compile(r"per_layer|(^|_)ple(_|$)|altup|laurel", re.IGNORECASE)
 EXPERT_PATTERN = re.compile(r"(^|\.)experts(\.|$)")
@@ -120,7 +124,8 @@ def summarize_config(config: Dict[str, Any]) -> Dict[str, Any]:
         counts = Counter(types)
         # Every non-linear kind (full, sliding, sparse) has an attention matrix.
         attention = [i for i, t in enumerate(types) if not LINEAR_LAYER_PATTERN.search(t)]
-        sparse = [i for i in attention if "sparse" in types[i].lower()]
+        # transformers 5.18 renamed qwen_sparse_attention to indexed_attention.
+        sparse = [i for i in attention if re.search(r"sparse|indexed", types[i], re.IGNORECASE)]
         summary["layer_types"] = {
             "counts": dict(counts),
             "attention_layers": attention,
@@ -130,10 +135,13 @@ def summarize_config(config: Dict[str, Any]) -> Dict[str, Any]:
         }
     sparse_cfg = {k: text[k] for k in SPARSE_ATTENTION_KEYS if k in text}
     if sparse_cfg:
+        # The indexer keeps every complete block that fits its budget plus the
+        # incomplete tail, so sequences shorter than budget + ratio are dense.
         budget = sparse_cfg.get("indexer_budget")
-        # The indexer keeps every block while the sequence fits its budget, so
-        # shorter sequences see dense attention.
-        sparse_cfg["effectively_dense_below_tokens"] = budget
+        ratio = sparse_cfg.get("indexer_compress_ratio")
+        sparse_cfg["effectively_dense_below_tokens"] = (
+            budget + ratio if isinstance(budget, int) and isinstance(ratio, int) else budget
+        )
         summary["sparse_attention"] = sparse_cfg
     ple_cfg = {k: text[k] for k in PLE_KEYS if k in text}
     summary["per_layer_embedding"] = ple_cfg
@@ -155,7 +163,7 @@ def summarize_modules(named_modules: Iterable[Tuple[str, Any]], named_parameters
         type_counts[type(module).__name__] += 1
         if name and PLE_PATTERN.search(name.split(".")[-1]):
             ple_modules.append(name)
-    total = expert = vision = 0
+    total = expert = vision = table = 0
     for name, param in named_parameters:
         count = int(param.numel())
         total += count
@@ -164,6 +172,8 @@ def summarize_modules(named_modules: Iterable[Tuple[str, Any]], named_parameters
             expert += count
         if "visual" in lower or "vision" in lower:
             vision += count
+        if f"{PLE_TABLE_SUFFIX}." in lower:
+            table += count
     attention_types = {k: v for k, v in type_counts.items() if "Attention" in k}
     linear_like = {
         k: v for k, v in type_counts.items()
@@ -173,6 +183,10 @@ def summarize_modules(named_modules: Iterable[Tuple[str, Any]], named_parameters
         "parameters_total": total,
         "parameters_experts": expert,
         "parameters_vision": vision,
+        "parameters_ple_tables": table,
+        # --ple-offload keeps the PLE lookup tables in CPU memory.
+        "bf16_gb_on_gpu": round((total - table) * 2 / 1e9, 1),
+        "bf16_gb_ple_tables_in_ram": round(table * 2 / 1e9, 1),
         "attention_module_types": attention_types,
         "linear_attention_module_types": linear_like,
         "per_layer_embedding_modules": ple_modules[:20],
@@ -181,12 +195,18 @@ def summarize_modules(named_modules: Iterable[Tuple[str, Any]], named_parameters
 
 
 def active_parameter_estimate(modules: Dict[str, Any], moe: Dict[str, Any]) -> Optional[int]:
-    """Parameters used per token: non-expert params + routed share of experts."""
+    """Parameters used per token: non-expert params + routed share of experts.
+
+    PLE tables are lookups (a few rows per token) and are not counted.
+    """
     n_experts = moe.get("num_experts") or moe.get("num_local_experts") or moe.get("n_routed_experts")
     top_k = moe.get("num_experts_per_tok")
     if not n_experts or not top_k or not modules.get("parameters_experts"):
         return None
-    dense = modules["parameters_total"] - modules["parameters_experts"]
+    dense = (
+        modules["parameters_total"] - modules["parameters_experts"]
+        - modules.get("parameters_ple_tables", 0)
+    )
     return int(dense + modules["parameters_experts"] * float(top_k) / float(n_experts))
 
 
@@ -224,19 +244,28 @@ def probe_processor(adapter: ModelAdapter, image_token_id: Optional[int]) -> Dic
             "prompt_tokens": len(flat),
             "image_tokens": flat.count(int(token_id)) if token_id is not None else None,
             "budget_source": adapter.image_token_budget_source,
+            "has_mm_token_type_ids": inputs.get("mm_token_type_ids") is not None,
         }
+        # 1024x768 exceeds the study budget at native size, so more image
+        # tokens than budgeted means the processor ignored the pixel limits.
+        n_image = info[label]["image_tokens"]
+        budget = int(adapter.spec["image_token_budget"]) * len(images)
+        if n_image is not None and adapter.key.startswith("qwen"):
+            info[label]["within_image_budget"] = 0 < n_image <= budget
     return info
 
 
 def instantiate_meta(adapter: ModelAdapter) -> Dict[str, Any]:
     """Build the model on the meta device and inspect it (no weights read)."""
     import transformers
-    from accelerate import init_empty_weights
+    import torch
     from transformers import AutoConfig
 
     config = AutoConfig.from_pretrained(adapter.load_target, trust_remote_code=adapter.spec["trust_remote_code"])
     loader = getattr(transformers, adapter.spec["loader"])
-    with init_empty_weights():
+    # Not accelerate's init_empty_weights: it allocates each tensor in RAM
+    # first, and Qwen4's PLE table alone is tens of GB.
+    with torch.device("meta"):
         model = loader.from_config(config, trust_remote_code=adapter.spec["trust_remote_code"])
     adapter.model = model
     attention = adapter._text_attention_modules()

@@ -35,13 +35,12 @@ Zoom crops always keep full detail.
   - A kept token keeps its original M-RoPE position.
   - A merged token sits at its window's top-left position.
   - PLE ids follow the kept tokens.
-  - The plain position row is `0..L'-1`, so the causal mask and the
-    sparse-attention indexer see the shorter sequence.
+  - The causal mask and the sparse-attention indexer see the shorter sequence.
 - **Floor.** The smallest budget is one token per window (`1/w^2` of the
   photo). At `keep_ratio <= 1/w^2` every window is merged.
 
 **No change to the weights.** With `keep_ratio = 1` the merged path is the
-model's own forward. On a random tiny `qwen4_exp` checkpoint (sparse
+model's own forward. On a random tiny `qwen4_moe` checkpoint (sparse
 attention active, PLE on) the log-likelihoods are identical, and greedy
 generation gives the same tokens. Generation runs a KV-cached decode loop on
 the merged sequence. Each of its tokens equals the argmax of the uncached
@@ -56,9 +55,9 @@ and attention reads only the top blocks. A photo token's prior is:
 2. normalised per query;
 3. averaged over the question tokens.
 
-The pass stops at that layer and scores the blocks itself, without running
-the indexer's mask. Its vectorised scores pick exactly the blocks the indexer itself selects, for
-every query (unit test on a tiny checkpoint).
+The pass stops at that layer and scores the blocks itself, because the indexer
+returns only the selected positions. These scores pick exactly the blocks the
+indexer selects, for every query (unit test on a tiny checkpoint).
 
 - **`--merge-mode qsa`** ranks windows by the prior alone (training-free).
 - **`--merge-mode router --prior-weight w`** ranks by
@@ -205,9 +204,10 @@ the same token count) is the uniform-compression baseline.
 - **Validation so far.**
   - Unit tests cover labels, merge plans, router training on synthetic
     features, the gate and the sweep.
-  - Merged-versus-native equivalence is tested on a random tiny `qwen4_exp`
+  - Merged-versus-native equivalence is tested on a random tiny `qwen4_moe`
     checkpoint.
-  - The whole loop ran on that checkpoint through the CLI: `info-gain`,
+  - The whole loop ran through the CLI on an earlier tiny `qwen4_exp`
+    checkpoint: `info-gain`,
     `router-distill`, `router-eval`, `eval` with merging and the gate,
     `grpo` with merging and the Delta-SI scorer, and a second distillation
     round from its rollouts.
@@ -215,7 +215,7 @@ the same token count) is the uniform-compression baseline.
 - **Mean merging.** A merged token is the plain mean of its window. No
   attention re-weighting by group size is applied (that would need a
   modified attention kernel).
-- **Model support.** Qwen4 (`qwen4_exp`) only, with batch size 1. It is the
+- **Model support.** Qwen4 (`qwen4_moe`) only, with batch size 1. It is the
   architecture on which the merged forward was checked against the native
   one. The merged path bypasses the model's own forward, so on another model
   anything else that forward does (for example DeepStack injection) would be

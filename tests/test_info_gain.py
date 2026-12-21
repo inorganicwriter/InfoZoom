@@ -426,7 +426,7 @@ def test_probe_summarize_config_sparse_attention_and_ple_ids():
     from scripts.probe_model_architecture import summarize_config
 
     text = {
-        "layer_types": ["linear_attention", "linear_attention", "qwen_sparse_attention"] * 2,
+        "layer_types": ["linear_attention", "linear_attention", "indexed_attention"] * 2,
         "indexer_budget": 2048, "indexer_compress_ratio": 4,
         "ple_layer_ids": [], "ple_embed_dim": 2048,
     }
@@ -434,8 +434,8 @@ def test_probe_summarize_config_sparse_attention_and_ple_ids():
     layers = summary["layer_types"]
     assert layers["attention_layers"] == [2, 5]
     assert layers["sparse_attention_layers"] == [2, 5]
-    assert layers["last_attention_layer_type"] == "qwen_sparse_attention"
-    assert summary["sparse_attention"]["effectively_dense_below_tokens"] == 2048
+    assert layers["last_attention_layer_type"] == "indexed_attention"
+    assert summary["sparse_attention"]["effectively_dense_below_tokens"] == 2052
     # PLE fields with no PLE layers configured: not reported as present.
     assert summary["has_per_layer_embeddings_in_config"] is False
     text["ple_layer_ids"] = [8, 16]
@@ -467,6 +467,24 @@ def test_probe_summarize_modules_and_active_params():
     assert info["linear_attention_module_types"] == {"GatedDeltaNet": 1}
     assert info["has_per_layer_embedding_modules"] is True
     assert active_parameter_estimate(info, {"num_experts": 4, "num_experts_per_tok": 1}) == 52 + 16
+
+
+def test_probe_reports_ple_tables_separately():
+    torch = pytest.importorskip("torch")
+    from scripts.probe_model_architecture import active_parameter_estimate, summarize_modules
+
+    model = torch.nn.Module()
+    model.dense = torch.nn.Linear(4, 4, bias=False)
+    model.experts = torch.nn.ModuleList([torch.nn.Linear(4, 4, bias=False) for _ in range(4)])
+    model.ple_embedding = torch.nn.Module()
+    model.ple_embedding.ngram_embedding = torch.nn.Embedding(100, 4)
+    root = torch.nn.Module()
+    root.ple = model
+    info = summarize_modules(root.named_modules(), root.named_parameters())
+    assert info["parameters_total"] == 16 + 64 + 400
+    assert info["parameters_ple_tables"] == 400
+    # Table rows are looked up, not computed with: 16 dense + a quarter of the experts.
+    assert active_parameter_estimate(info, {"num_experts": 4, "num_experts_per_tok": 1}) == 16 + 16
 
 
 def test_info_gain_cli_without_predictions_scores_grid_only(tmp_path, monkeypatch):

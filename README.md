@@ -25,10 +25,13 @@ uncertainty gate lets confident samples answer in one pass.
 ## Install
 
 ```bash
-pip install -e ".[analysis,dev]"
+pip install -e ".[analysis,dev,qwen4]"
 ```
 
-Qwen4 (`qwen4_exp`) needs transformers 5.14 or later.
+Qwen4-35B-A3B (`qwen4_moe`) needs Python 3.11 and transformers 5.27.1 or
+later. The `qwen4` extra installs what the checkpoint's own processor code
+imports. Set `USE_HUB_KERNELS=0`, or transformers may download unpinned kernel
+code from the Hub at run time.
 
 ## Commands
 
@@ -81,8 +84,9 @@ training commands refuse them too.
 ## Status
 
 All components are unit-tested and have run end to end on random tiny
-`qwen4_exp` checkpoints. Nothing has been trained on the real
-Qwen4-35B-A3B yet.
+`qwen4_moe` checkpoints. The real checkpoint's configuration has been probed
+([docs/INFO_GAIN.md](docs/INFO_GAIN.md) §5), but its weights have not been run
+and nothing has been trained on it.
 
 - **Benchmark converters.** Tested on fixtures, the V*Bench question file
   and the first rows of the real `hr_bench_4k.tsv`. They have not been run
@@ -90,13 +94,11 @@ Qwen4-35B-A3B yet.
 - **Visual-CoT converter.** Tested on fixtures and on the real metadata
   files; it has not been run on the extracted images.
 - **vLLM rollouts and LoRA hot-loading.** Tested against a fake of the vLLM
-  API only; run `vllm-probe` on the server first.
+  API only; run `vllm-probe` on the server first. vLLM 0.35.0 does not
+  register `qwen4_moe` and needs a config override
+  ([docs/SERVER.md](docs/SERVER.md) §1).
 - **PLE offloading, the QSA prior and attention boxes.** Tested on tiny
-  checkpoints. The real checkpoint's PLE and indexer sizes are not known
-  yet.
-- **Batched QSA indexer.** On by default; same masks and outputs as the
-  transformers loop on tiny checkpoints (`--exact-indexer` keeps the loop).
-  It is not yet timed on the real checkpoint (`scripts/bench_qsa_indexer.py`).
+  checkpoints. The real checkpoint needs `--ple-offload`.
 
 The self-report and attention analyses of Delta-SI are reported by the GLARE
 audit, which reads this project's `info_gain.jsonl`; this project uses the

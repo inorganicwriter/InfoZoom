@@ -195,7 +195,7 @@ python -c "import json,sys; [print(json.loads(l)['image_id']) for l in open(sys.
 wc -l $P/clue_ids.txt
 ```
 
-GLARE 的 Qwen4 试点还没跑（`$G/results_qwen4.json` 不存在，例如 SGLang 还没部署好）时，跳过本节。4.1 去掉 `--clues`，改用 `--ids $P/split/train_ids.csv --limit 20`，这样只评网格候选。
+GLARE 的 Qwen4 试点还没跑（`$G/results_qwen4.json` 不存在，例如 Qwen4 的推理服务还没部署好）时，跳过本节。4.1 去掉 `--clues`，改用 `--ids $P/split/train_ids.csv --limit 20`，这样只评网格候选。
 
 ---
 

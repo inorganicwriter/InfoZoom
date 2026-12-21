@@ -79,6 +79,7 @@ needs Python 3.11 or later:
 export VLLM_ALLOW_RUNTIME_LORA_UPDATING=True
 vllm serve "$QWEN4_PATH" --served-model-name qwen4 --trust-remote-code \
   --hf-overrides '{"model_type": "qwen4_exp", "architectures": ["Qwen4ExpForConditionalGeneration"]}' \
+  --chat-template "$QWEN4_PATH/tokenizer-compat/chat_template.jinja" \
   --tensor-parallel-size 4 --dtype bfloat16 \
   --enable-lora --max-lora-rank 16 --max-loras 2 \
   --limit-mm-per-prompt '{"image": 4}' --max-model-len 16384 \
@@ -92,6 +93,10 @@ vllm serve "$QWEN4_PATH" --served-model-name qwen4 --trust-remote-code \
   `indexed_attention` and LoRA. This is read from the source and has not been
   run on the real weights. If loading fails, use `--rollout-engine hf`; drop the
   override once vLLM registers the class.
+- **`--chat-template`** is required: the checkpoint has no Jinja template in its
+  root, and vLLM rejects every chat request without one. The prompt itself is
+  still rendered by the checkpoint's Python tokenizer. Do not copy the template
+  into the checkpoint root; the trainer's processor refuses to run with it.
 - **PLE table.** vLLM keeps it in CPU memory by default, so the 4090 machine
   needs 41 GB of free RAM for it.
 - **`--trust-remote-code`** loads the checkpoint's own tokenizer.

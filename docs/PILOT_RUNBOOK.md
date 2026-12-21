@@ -279,6 +279,7 @@ time python -m infozoom sft --samples data/train/imageo.jsonl data/train/viscot.
 export VLLM_ALLOW_RUNTIME_LORA_UPDATING=True
 vllm serve "$QWEN4_PATH" --served-model-name qwen4 --trust-remote-code \
   --hf-overrides '{"model_type": "qwen4_exp", "architectures": ["Qwen4ExpForConditionalGeneration"]}' \
+  --chat-template "$QWEN4_PATH/tokenizer-compat/chat_template.jinja" \
   --tensor-parallel-size 4 --dtype bfloat16 \
   --enable-lora --max-lora-rank 16 --max-loras 2 \
   --limit-mm-per-prompt '{"image": 4}' --max-model-len 16384 \
@@ -291,6 +292,7 @@ vllm serve "$QWEN4_PATH" --served-model-name qwen4 --trust-remote-code \
 - NCCL 启动时卡住，就设置 `NCCL_P2P_DISABLE=1`。
 - vLLM 0.35.0 要求 Python ≥ 3.11，现有的 `vllm_env`（3.10）不能用，需要新建环境；4090 主机还要有 41 GB 空闲内存放 PLE 表。
 - vLLM 0.35.0 没有注册 `qwen4_moe`，`--hf-overrides` 让它按结构相同的 `qwen4_exp` 加载。这只在源码上核对过，没有在真实权重上跑过。
+- `--chat-template` 不能省：权重根目录没有 Jinja 模板，不给模板时 vLLM 会拒绝所有聊天请求。不要把模板复制到模型根目录，否则训练端的处理器会报错。
 - 加载失败时把日志发给代码维护者，第 8.1 步改用 HF 采样，其余步骤照常。
 
 ### 6.2 探测（L20）
